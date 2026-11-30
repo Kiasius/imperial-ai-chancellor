@@ -1,0 +1,305 @@
+import AppKit
+import SwiftUI
+
+@main
+@MainActor
+final class ImperialAIChancellorApp: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var orchestrator: WindowOrchestrator?
+    private var tabBarPanel: TabBarPanel?
+    private var hotkeyManager: HotkeyManager?
+
+    static func main() {
+        let app = NSApplication.shared
+        // Critical for Stage Manager safety: accessory apps never become a competing Stage Manager group.
+        app.setActivationPolicy(.accessory)
+        let delegate = ImperialAIChancellorApp()
+        app.delegate = delegate
+        app.run()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ensure any older running instance is cleanly terminated when launching a rebuilt bundle.
+        if let bid = Bundle.main.bundleIdentifier {
+            let currentPID = ProcessInfo.processInfo.processIdentifier
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                where app.processIdentifier != currentPID {
+                app.terminate()
+            }
+        }
+
+        if let appIcon = BrandAssets.brandImage() {
+            NSApp.applicationIconImage = appIcon
+        }
+
+        let orchestrator = WindowOrchestrator()
+        self.orchestrator = orchestrator
+
+        setupHotkeys()
+        orchestrator.onCommandHotkeysShouldUpdate = { [weak self] enabled in
+            self?.hotkeyManager?.setCommandNumberHotkeysEnabled(enabled)
+        }
+
+        let initialRect = NSRect(x: 180, y: 800, width: 980, height: orchestrator.tabBarHeight)
+        let panel = TabBarPanel(contentRect: initialRect)
+        let hostingView = NSHostingView(rootView: TabBarView(orchestrator: orchestrator))
+        hostingView.autoresizingMask = [.width, .height]
+
+        if #available(macOS 26.0, *) {
+            let glassView = NSGlassEffectView(frame: NSRect(origin: .zero, size: initialRect.size))
+            glassView.style = .clear
+            glassView.cornerRadius = 14
+            glassView.tintColor = nil
+            glassView.autoresizingMask = [.width, .height]
+            glassView.contentView = hostingView
+            panel.contentView = glassView
+        } else {
+            panel.contentView = hostingView
+        }
+        self.tabBarPanel = panel
+
+        orchestrator.attach(tabBarPanel: panel)
+        hotkeyManager?.setCommandNumberHotkeysEnabled(orchestrator.shouldEnableCommandNumberHotkeys)
+
+        setupStatusItem()
+
+        // Prompt once gently if Accessibility permission isn't granted yet so window alignment works right away.
+        if !AccessibilityHelper.isTrusted(prompt: false) {
+            _ = AccessibilityHelper.isTrusted(prompt: true)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotkeyManager?.unregisterAll()
+    }
+
+    // MARK: - Menu Bar Status Item
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            if let brandIcon = BrandAssets.menuBarIcon() {
+                button.image = brandIcon
+            } else {
+                button.image = NSImage(systemSymbolName: "crown.fill", accessibilityDescription: "Imperial AI Chancellor")
+            }
+            button.imagePosition = .imageOnly
+            button.toolTip = "Imperial AI Chancellor — 多 AI 统一标签中枢"
+        }
+        statusItem = item
+        rebuildMenu()
+    }
+
+    @objc private func rebuildMenu() {
+        guard let orchestrator else { return }
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let titleItem = NSMenuItem(title: "Imperial AI Chancellor", action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        menu.addItem(titleItem)
+
+        let modeLabel = orchestrator.effectiveStageManagerSafeMode
+            ? "当前模式：台前调度安全模式 (Stage Manager)"
+            : "当前模式：经典贴合模式"
+        let modeStatus = NSMenuItem(title: modeLabel, action: nil, keyEquivalent: "")
+        modeStatus.isEnabled = false
+        menu.addItem(modeStatus)
+        menu.addItem(.separator())
+
+        let toggleBar = NSMenuItem(
+            title: orchestrator.isTabBarVisible ? "隐藏顶部标签栏 (⌃⌥Space)" : "显示顶部标签栏 (⌃⌥Space)",
+            action: #selector(toggleTabBar),
+            keyEquivalent: ""
+        )
+        toggleBar.target = self
+        menu.addItem(toggleBar)
+
+        let alignItem = NSMenuItem(
+            title: "重新对齐当前 AI 窗口",
+            action: #selector(alignActiveWindow),
+            keyEquivalent: ""
+        )
+        alignItem.target = self
+        menu.addItem(alignItem)
+
+        let launchAllItem = NSMenuItem(
+            title: "后台一键启动全部原生 AI",
+            action: #selector(launchAllNative),
+            keyEquivalent: ""
+        )
+        launchAllItem.target = self
+        menu.addItem(launchAllItem)
+
+        menu.addItem(.separator())
+
+        // Provider quick-switch list
+        for (idx, provider) in orchestrator.enabledProviders.enumerated() {
+            let shortcutHint = idx < 9 ? " (⌘\(idx + 1))" : ""
+            let runningDot = orchestrator.isProviderRunning(provider) ? " ●" : ""
+            let quotaText = orchestrator.quota(for: provider.id).compactPillText().map { " [\($0)]" } ?? ""
+            let item = NSMenuItem(
+                title: "\(provider.name)\(runningDot)\(quotaText)\(shortcutHint)",
+                action: #selector(selectProviderFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.tag = idx
+            item.target = self
+            item.state = (orchestrator.activeProviderId == provider.id) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menu.addItem(.separator())
+
+        let addItem = NSMenuItem(title: "添加新的 AI 成员…", action: #selector(openAddProvider), keyEquivalent: "")
+        addItem.target = self
+        menu.addItem(addItem)
+
+        let rescanItem = NSMenuItem(title: "扫描本机已安装的 AI 应用", action: #selector(rescanProviders), keyEquivalent: "")
+        rescanItem.target = self
+        menu.addItem(rescanItem)
+
+        // Layout Mode submenu
+        let layoutSubmenu = NSMenu()
+        for mode in LayoutMode.allCases {
+            let mItem = NSMenuItem(
+                title: mode.displayName,
+                action: #selector(selectLayoutMode(_:)),
+                keyEquivalent: ""
+            )
+            mItem.representedObject = mode.rawValue
+            mItem.target = self
+            mItem.state = (orchestrator.config.settings.layoutMode == mode) ? .on : .off
+            layoutSubmenu.addItem(mItem)
+        }
+        let layoutRoot = NSMenuItem(title: "Stage Manager 适配策略", action: nil, keyEquivalent: "")
+        layoutRoot.submenu = layoutSubmenu
+        menu.addItem(layoutRoot)
+
+        let autoAlignItem = NSMenuItem(title: "切换标签时自动对齐窗口尺寸", action: #selector(toggleAutoAlign), keyEquivalent: "")
+        autoAlignItem.target = self
+        autoAlignItem.state = orchestrator.config.settings.autoAlignWindows ? .on : .off
+        menu.addItem(autoAlignItem)
+
+        let autoHideItem = NSMenuItem(title: "切换到其他软件时自动隐藏标签栏", action: #selector(toggleAutoHide), keyEquivalent: "")
+        autoHideItem.target = self
+        autoHideItem.state = orchestrator.config.settings.autoHideWhenUnrelatedAppActive ? .on : .off
+        menu.addItem(autoHideItem)
+
+        let globalCmdItem = NSMenuItem(title: "在所有软件中全局启用 ⌘1~9 切换", action: #selector(toggleGlobalCommandShortcuts), keyEquivalent: "")
+        globalCmdItem.target = self
+        globalCmdItem.state = orchestrator.config.settings.globalCommandShortcuts ? .on : .off
+        menu.addItem(globalCmdItem)
+
+        menu.addItem(.separator())
+
+        let openConfigItem = NSMenuItem(title: "在 Finder 中打开 providers.json", action: #selector(openConfig), keyEquivalent: "")
+        openConfigItem.target = self
+        menu.addItem(openConfigItem)
+
+        let openUsageItem = NSMenuItem(title: "在 Finder 中打开 usage.json（用量协议）", action: #selector(openUsageConfig), keyEquivalent: "")
+        openUsageItem.target = self
+        menu.addItem(openUsageItem)
+
+        let reloadConfigItem = NSMenuItem(title: "重新加载配置文件", action: #selector(reloadConfig), keyEquivalent: "")
+        reloadConfigItem.target = self
+        menu.addItem(reloadConfigItem)
+
+        if !orchestrator.isAccessibilityTrusted {
+            let axItem = NSMenuItem(title: "⚠️ 清除旧授权并重新授予辅助功能…", action: #selector(openAccessibility), keyEquivalent: "")
+            axItem.target = self
+            menu.addItem(axItem)
+        }
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 Imperial AI Chancellor", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem?.menu = menu
+    }
+
+    private func setupHotkeys() {
+        let manager = HotkeyManager()
+        manager.onToggleTabBar = { [weak self] in
+            self?.orchestrator?.toggleTabBarVisibility()
+        }
+        manager.onSelectTabIndex = { [weak self] index in
+            self?.orchestrator?.switchToTab(index: index)
+        }
+        manager.registerDefaults()
+        hotkeyManager = manager
+    }
+
+    // MARK: - Menu Actions
+
+    @objc private func toggleTabBar() {
+        orchestrator?.toggleTabBarVisibility()
+    }
+
+    @objc private func alignActiveWindow() {
+        orchestrator?.alignActiveWindowToWorkspace()
+    }
+
+    @objc private func launchAllNative() {
+        orchestrator?.launchAllNativeProviders()
+    }
+
+    @objc private func selectProviderFromMenu(_ sender: NSMenuItem) {
+        orchestrator?.switchToTab(index: sender.tag)
+    }
+
+    @objc private func openAddProvider() {
+        orchestrator?.presentAddProvider()
+    }
+
+    @objc private func rescanProviders() {
+        orchestrator?.rescanInstalledProviders()
+    }
+
+    @objc private func selectLayoutMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = LayoutMode(rawValue: raw) else { return }
+        orchestrator?.updateLayoutMode(mode)
+    }
+
+    @objc private func toggleAutoAlign() {
+        orchestrator?.toggleAutoAlign()
+    }
+
+    @objc private func toggleAutoHide() {
+        orchestrator?.toggleAutoHide()
+    }
+
+    @objc private func toggleGlobalCommandShortcuts() {
+        orchestrator?.toggleGlobalCommandShortcuts()
+    }
+
+    @objc private func openConfig() {
+        orchestrator?.openConfigInFinder()
+    }
+
+    @objc private func openUsageConfig() {
+        orchestrator?.openUsageConfigInFinder()
+    }
+
+    @objc private func reloadConfig() {
+        orchestrator?.reloadConfig()
+    }
+
+    @objc private func openAccessibility() {
+        AccessibilityHelper.resetStalePermissionAndOpenSettings()
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}
+
+extension ImperialAIChancellorApp: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        orchestrator?.refreshEnvironmentState()
+        rebuildMenu()
+    }
+}

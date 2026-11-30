@@ -1,0 +1,27 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+*.xcuserstate
+DerivedData/
+
+# Build & Release Outputs
+build/
+dist/
+
+# Personal Runtime State & Local Session Notes
+config/usage.json
+HANDOFF.md
+
+# Local Certificates & Keys
+*.p12
+*.pem
+*.cer
+*.key
+
+# macOS Finder / Editor Noise
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes

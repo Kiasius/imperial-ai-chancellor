@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "settings": {
+    "layoutMode": "auto",
+    "autoHideWhenUnrelatedAppActive": true,
+    "autoAlignWindows": true,
+    "globalCommandShortcuts": false,
+    "tabBarHeight": 42,
+    "stageManagerLeftMargin": 176
+  },
+  "providers": [
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "kind": "nativeApp",
+      "bundleId": "com.openai.codex",
+      "alternateBundleIds": [
+        "com.openai.chat"
+      ],
+      "appPath": "/Applications/ChatGPT.app",
+      "accentHex": "#10A37F",
+      "enabled": true
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "kind": "nativeApp",
+      "bundleId": "com.google.GeminiMacOS",
+      "alternateBundleIds": [
+        "com.google.antigravity"
+      ],
+      "appPath": "/Applications/Gemini.app",
+      "accentHex": "#4285F4",
+      "enabled": true
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "kind": "nativeApp",
+      "bundleId": "com.anthropic.claudefordesktop",
+      "appPath": "/Applications/Claude.app",
+      "accentHex": "#D97757",
+      "enabled": true
+    }
+  ]
+}

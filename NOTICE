@@ -1,0 +1,45 @@
+Imperial AI Chancellor
+Copyright © 2026 Keping Ruan (阮柯平). All rights reserved.
+Author & Rights Holder: Keping Ruan (阮柯平), also known as Kiasius Reis.
+
+===============================================================================
+1. BRAND ARTWORK & ICON COPYRIGHT EXCLUSION (ALL RIGHTS RESERVED)
+===============================================================================
+
+While the source code, build scripts, and documentation of Imperial AI
+Chancellor are licensed under the MIT License (see `LICENSE`), the custom brand
+emblem, app icon, and visual identity artwork located in `assets/`:
+
+  - assets/brand-logo-source.jpg
+  - assets/BrandLogo.png
+  - assets/AppIcon.icns
+  - The crimson-and-gold sunburst "R" crest and all derivative renderings
+
+are Copyright © 2026 Keping Ruan (阮柯平). All rights reserved.
+
+These brand assets are EXCLUDED from the MIT License. You may keep them intact
+when building or running unmodified copies of this repository for personal use,
+but you may NOT use, redistribute, modify, or repurpose them as the icon, logo,
+or brand identity of derivative works, forks, or commercial products without
+prior written permission from Keping Ruan (阮柯平 / Kiasius Reis). Forks and
+redistributed derivatives MUST replace the artwork in `assets/` with original
+assets. See `assets/ASSETS_LICENSE.md` for full terms.
+
+===============================================================================
+2. THIRD-PARTY TRADEMARKS & NON-AFFILIATION DISCLAIMER
+===============================================================================
+
+Imperial AI Chancellor is an independent open-source utility and is NOT
+affiliated with, sponsored by, or endorsed by OpenAI, Google, Anthropic,
+Perplexity, Quora/Poe, xAI, Apple, or any other third-party company mentioned
+in this repository.
+
+All product names, application icons (loaded dynamically at runtime from apps
+already installed on the user's machine; never bundled in this repository), and
+trademarks (including ChatGPT, Codex, Gemini, Antigravity, Claude, Perplexity,
+Poe, Grok, macOS, and Stage Manager) are the property of their respective
+owners.
+
+Quota synchronization invokes official, unmodified local CLIs installed by the
+user strictly on the user's own behalf; continued availability depends on each
+vendor's CLI interface and terms of service.

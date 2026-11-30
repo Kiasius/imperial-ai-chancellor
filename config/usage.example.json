@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "quotas": {
+    "chatgpt": {
+      "source": "none",
+      "usageURL": "https://chatgpt.com/codex/settings/usage"
+    },
+    "gemini": {
+      "source": "none",
+      "usageURL": "https://antigravity.google"
+    },
+    "claude": {
+      "source": "none",
+      "usageURL": "https://claude.ai/settings/usage"
+    }
+  }
+}

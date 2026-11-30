@@ -1,0 +1,199 @@
+import Foundation
+import SwiftUI
+
+struct ProviderQuota: Codable, Equatable, Sendable {
+    // Primary short-window quota (e.g. 5h limit)
+    var remainingPercent: Int?
+    var resetAt: Date?
+    var label: String?
+
+    // Secondary long-window quota (e.g. Weekly limit)
+    var weeklyRemainingPercent: Int?
+    var weeklyResetAt: Date?
+    var weeklyLabel: String?
+
+    var source: String?
+    var updatedAt: Date?
+    var usageURL: String?
+
+    var primaryLabel: String {
+        label.flatMap { $0.isEmpty ? nil : $0 } ?? (weeklyRemainingPercent != nil ? "5h" : "")
+    }
+
+    var longWindowLabel: String { weeklyLabel ?? "周" }
+
+    func effectiveRemainingPercent(now: Date = Date()) -> Int? {
+        effectivePercent(remainingPercent, resetAt: resetAt, now: now)
+    }
+
+    func effectiveWeeklyRemainingPercent(now: Date = Date()) -> Int? {
+        effectivePercent(weeklyRemainingPercent, resetAt: weeklyResetAt, now: now)
+    }
+
+    func formattedCountdown(now: Date = Date()) -> String? {
+        formatCountdown(to: resetAt, now: now)
+    }
+
+    func formattedWeeklyCountdown(now: Date = Date()) -> String? {
+        formatCountdown(to: weeklyResetAt, now: now)
+    }
+
+    func formattedResetClock(now: Date = Date()) -> String? {
+        Self.formatClock(resetAt, now: now)
+    }
+
+    func formattedWeeklyResetClock(now: Date = Date()) -> String? {
+        Self.formatClock(weeklyResetAt, now: now)
+    }
+
+    func primarySegmentText(now: Date = Date()) -> String? {
+        let pct = effectiveRemainingPercent(now: now)
+        let cd = formattedCountdown(now: now)
+        let prefix = primaryLabel.isEmpty ? "" : "\(primaryLabel) "
+        switch (pct, cd) {
+        case let (p?, c?): return "\(prefix)\(p)%·\(c)"
+        case let (p?, nil): return "\(prefix)\(p)%"
+        case let (nil, c?): return "\(prefix)\(c)"
+        case (nil, nil): return nil
+        }
+    }
+
+    func weeklySegmentText(now: Date = Date()) -> String? {
+        let pct = effectiveWeeklyRemainingPercent(now: now)
+        let cd = formattedWeeklyCountdown(now: now)
+        switch (pct, cd) {
+        case let (p?, c?): return "\(longWindowLabel) \(p)%·\(c)"
+        case let (p?, nil): return "\(longWindowLabel) \(p)%"
+        case let (nil, c?): return "\(longWindowLabel) \(c)"
+        case (nil, nil): return nil
+        }
+    }
+
+    func compactPillText(now: Date = Date()) -> String? {
+        let parts = [primarySegmentText(now: now), weeklySegmentText(now: now)].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " | ")
+    }
+
+    func statusColor(now: Date = Date()) -> Color {
+        Self.colorForPercent(effectiveRemainingPercent(now: now))
+    }
+
+    func weeklyStatusColor(now: Date = Date()) -> Color {
+        Self.colorForPercent(effectiveWeeklyRemainingPercent(now: now))
+    }
+
+    // MARK: - Helpers
+
+    private var isLiveCLISource: Bool {
+        source == CodexQuotaReader.source || source == GeminiQuotaReader.source
+    }
+
+    private func awaitsLiveRefresh(after resetAt: Date, now: Date) -> Bool {
+        isLiveCLISource && resetAt <= now && (updatedAt ?? .distantPast) < resetAt
+    }
+
+    private func effectivePercent(_ raw: Int?, resetAt: Date?, now: Date) -> Int? {
+        guard let raw else { return nil }
+        if let resetAt, now >= resetAt {
+            if awaitsLiveRefresh(after: resetAt, now: now) { return nil }
+            if !isLiveCLISource { return 100 }
+        }
+        return max(0, min(100, raw))
+    }
+
+    private func formatCountdown(to target: Date?, now: Date) -> String? {
+        guard let target else { return nil }
+        let interval = target.timeIntervalSince(now)
+        if interval <= 0 {
+            if awaitsLiveRefresh(after: target, now: now) { return "待同步" }
+            return isLiveCLISource ? nil : "已恢复"
+        }
+        let seconds = Int(interval)
+        let days = seconds / 86400
+        let hours = (seconds % 86400) / 3600
+        let minutes = (seconds % 3600) / 60
+
+        if days > 0 {
+            return hours > 0 ? "\(days)d\(hours)h" : "\(days)d"
+        }
+        if hours > 0 {
+            return minutes > 0 ? "\(hours)h\(minutes)m" : "\(hours)h"
+        }
+        return "\(max(1, minutes))m"
+    }
+
+    private static func formatClock(_ target: Date?, now: Date) -> String? {
+        guard let target else { return nil }
+        let cal = Calendar.current
+        let fmt = DateFormatter()
+        if cal.isDate(target, inSameDayAs: now) {
+            fmt.dateFormat = "HH:mm"
+        } else if let tomorrow = cal.date(byAdding: .day, value: 1, to: now),
+                  cal.isDate(target, inSameDayAs: tomorrow) {
+            fmt.dateFormat = "明天 HH:mm"
+        } else {
+            fmt.dateFormat = "MM/dd HH:mm"
+        }
+        return fmt.string(from: target)
+    }
+
+    static func colorForPercent(_ pct: Int?) -> Color {
+        guard let pct else { return .secondary }
+        if pct > 50 {
+            return Color(red: 0.16, green: 0.78, blue: 0.45)
+        } else if pct > 20 {
+            return Color(red: 0.96, green: 0.65, blue: 0.14)
+        } else {
+            return Color(red: 0.93, green: 0.27, blue: 0.29)
+        }
+    }
+}
+
+struct UsageConfig: Codable, Equatable, Sendable {
+    var version: Int
+    var quotas: [String: ProviderQuota]
+
+    static let empty = UsageConfig(version: 1, quotas: [:])
+}
+
+@MainActor
+final class UsageStore {
+    let usageURL: URL
+
+    private static let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return e
+    }()
+
+    private static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
+    init(configURL: URL) {
+        self.usageURL = configURL.deletingLastPathComponent().appendingPathComponent("usage.json")
+    }
+
+    func load() throws -> UsageConfig {
+        do {
+            let data = try Data(contentsOf: usageURL)
+            return try Self.decoder.decode(UsageConfig.self, from: data)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .empty
+        }
+    }
+
+    func save(_ config: UsageConfig) throws {
+        let data = try Self.encoder.encode(config)
+        let dir = usageURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try data.write(to: usageURL, options: .atomic)
+    }
+
+    func modDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: usageURL.path)[.modificationDate]) as? Date
+    }
+}
