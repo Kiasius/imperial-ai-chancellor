@@ -24,6 +24,10 @@
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" />
 </p>
 
+<p align="center">
+  <img src="./docs/hero.png" alt="Imperial AI Chancellor floating Liquid Glass tab bar with live dual quota rings aligned above native Claude Desktop" width="100%" />
+</p>
+
 ---
 
 ## Overview

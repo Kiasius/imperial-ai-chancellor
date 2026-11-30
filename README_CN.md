@@ -24,6 +24,10 @@
   <img alt="MIT 协议" src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" />
 </p>
 
+<p align="center">
+  <img src="./docs/hero.png" alt="Imperial AI Chancellor 清透液态玻璃顶部标签栏与实时双圆环额度展示" width="100%" />
+</p>
+
 ---
 
 ## 简介
