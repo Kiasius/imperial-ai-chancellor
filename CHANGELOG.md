@@ -2,6 +2,20 @@
 
 All notable changes to Imperial AI Chancellor are documented in this file.
 
+## v0.5.0 — 2026-11-30
+
+### Added
+- Auto-adaptive bilingual UI (`Core/L10n.swift`): menus, tooltips, quota labels, editor sheets, and status hints automatically follow macOS preferred language (English or Simplified Chinese).
+- Native **Launch at Login** toggle in the menu bar backed by `SMAppService.mainApp` (`Core/LoginItemManager.swift`).
+- Live-switchable **Tab Bar Glass Style** (`Clear Liquid Glass` vs. higher-contrast `Regular Glass`) persisted in `providers.json` and applied live on both macOS 26+ (`NSGlassEffectView`) and macOS 14–15 (`NSVisualEffectView`).
+- Swift Testing unit test suite (`Tests/ImperialAIChancellorTests/`) covering `CoordinateConverter`, `QuotaInspector` (Gemini & Claude English/Chinese parsers and false-positive guards), `GeminiQuotaReader.parseUsageJSON`, `ProviderQuota` countdown/expiry logic, and backwards-compatible config decoding.
+- GitHub Actions macOS CI workflow (`.github/workflows/ci.yml`), issue/PR templates (`.github/`), and `SECURITY.md`.
+
+### Changed
+- Improved text, badge, and quota ring legibility over dark or textured wallpapers in `UI/TabBarView.swift` while keeping Clear Liquid Glass as the default look.
+- Guarded `NSGlassEffectView` compilation with `#if compiler(>=6.2)` alongside `#available(macOS 26.0, *)` so builds remain clean on macOS 15 / Xcode 16 toolchains as well as macOS 26+.
+- Clarified Apple Silicon (`arm64`) prebuilt binary vs. Intel (`x86_64`) source build instructions in `README.md` and `README_CN.md`.
+
 ## v0.4.0 — 2026-11-30
 
 ### Added

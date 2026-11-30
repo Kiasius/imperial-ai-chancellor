@@ -33,15 +33,18 @@ enum GeminiQuotaReader {
         var errorDescription: String? {
             switch self {
             case .launch:
-                return "无法启动 Antigravity CLI（agy）。"
+                return L10n.t("无法启动 Antigravity CLI（agy）。", "Failed to start the Antigravity CLI (agy).")
             case .timeout:
-                return "读取 Gemini 额度超时，请稍后重试。"
+                return L10n.t("读取 Gemini 额度超时，请稍后重试。", "Timed out reading Gemini quota. Please try again.")
             case .notSignedIn:
-                return "Antigravity CLI 尚未登录，请在终端运行 \"/Applications/Gemini.app/Contents/Helpers/agy\" acp --login 完成一次登录。"
+                return L10n.t(
+                    "Antigravity CLI 尚未登录，请在终端运行 \"/Applications/Gemini.app/Contents/Helpers/agy\" acp --login 完成一次登录。",
+                    "Antigravity CLI is not signed in. Run \"/Applications/Gemini.app/Contents/Helpers/agy\" acp --login in Terminal once."
+                )
             case .invalidOutput:
-                return "Antigravity CLI 返回格式异常，请稍后重试。"
+                return L10n.t("Antigravity CLI 返回格式异常，请稍后重试。", "Unexpected response format from Antigravity CLI. Please try again.")
             case .missingQuota:
-                return "当前 Antigravity 账户未返回 Gemini 额度分组。"
+                return L10n.t("当前 Antigravity 账户未返回 Gemini 额度分组。", "No Gemini quota group was returned for this Antigravity account.")
             }
         }
     }
@@ -228,7 +231,7 @@ enum GeminiQuotaReader {
             label: shortPct != nil ? "5h" : nil,
             weeklyRemainingPercent: weeklyPct,
             weeklyResetAt: weeklyReset,
-            weeklyLabel: weeklyPct != nil ? "周" : nil,
+            weeklyLabel: weeklyPct != nil ? L10n.t("周", "Wk") : nil,
             source: source,
             updatedAt: now,
             usageURL: usagePage

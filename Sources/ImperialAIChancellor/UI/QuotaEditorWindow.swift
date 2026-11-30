@@ -18,9 +18,16 @@ struct QuotaEditorView: View {
     @State private var scanMessage: String?
     @State private var isReading = false
 
-    enum ResetInputMode: String, CaseIterable {
-        case relative = "倒计时"
-        case clock = "具体时刻"
+    enum ResetInputMode: CaseIterable {
+        case relative
+        case clock
+
+        var displayName: String {
+            switch self {
+            case .relative: return L10n.t("倒计时", "Countdown")
+            case .clock: return L10n.t("具体时刻", "Exact Time")
+            }
+        }
     }
 
     init(
@@ -59,11 +66,11 @@ struct QuotaEditorView: View {
                 Circle()
                     .fill(provider.accentColor)
                     .frame(width: 10, height: 10)
-                Text("\(provider.name) 剩余用量与恢复时间")
+                Text(L10n.t("\(provider.name) 剩余用量与恢复时间", "\(provider.name) Quota & Reset Time"))
                     .font(.headline)
                 Spacer()
                 if let urlStr = initialQuota.usageURL, let url = URL(string: urlStr) {
-                    Button("官方用量页") {
+                    Button(L10n.t("官方用量页", "Usage Page")) {
                         NSWorkspace.shared.open(url)
                     }
                     .controlSize(.small)
@@ -92,12 +99,16 @@ struct QuotaEditorView: View {
                     }
                 } label: {
                     let syncTitle: String = {
-                        if CodexQuotaReader.supports(provider) { return "从 Codex 同步额度" }
-                        if GeminiQuotaReader.supports(provider) { return "从 Antigravity CLI 同步额度" }
-                        return "扫描当前 \(provider.name) 界面读取"
+                        if CodexQuotaReader.supports(provider) {
+                            return L10n.t("从 Codex 同步额度", "Sync from Codex")
+                        }
+                        if GeminiQuotaReader.supports(provider) {
+                            return L10n.t("从 Antigravity CLI 同步额度", "Sync from Antigravity CLI")
+                        }
+                        return L10n.t("扫描当前 \(provider.name) 界面读取", "Scan Current \(provider.name) Window")
                     }()
                     Label(
-                        isReading ? "正在读取…" : syncTitle,
+                        isReading ? L10n.t("正在读取…", "Reading…") : syncTitle,
                         systemImage: "arrow.clockwise"
                     )
                 }
@@ -119,7 +130,7 @@ struct QuotaEditorView: View {
             // Remaining Percentage
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("剩余额度")
+                    Text(L10n.t("剩余额度", "Remaining Quota"))
                         .font(.subheadline.weight(.medium))
                     Spacer()
                     Text("\(Int(remainingPercent.rounded()))%")
@@ -139,21 +150,21 @@ struct QuotaEditorView: View {
 
             // Reset / Recovery Time
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("设置恢复倒计时", isOn: $hasResetTime)
+                Toggle(L10n.t("设置恢复倒计时", "Set Reset Timer"), isOn: $hasResetTime)
                     .font(.subheadline.weight(.medium))
 
                 if hasResetTime {
-                    Picker("输入方式", selection: $resetMode) {
+                    Picker(L10n.t("输入方式", "Input Mode"), selection: $resetMode) {
                         ForEach(ResetInputMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
+                            Text(mode.displayName).tag(mode)
                         }
                     }
                     .pickerStyle(.segmented)
 
                     if resetMode == .relative {
                         HStack(spacing: 10) {
-                            Stepper("\(hours) 小时", value: $hours, in: 0...168)
-                            Stepper("\(minutes) 分钟", value: $minutes, in: 0...59)
+                            Stepper(L10n.t("\(hours) 小时", "\(hours) hr"), value: $hours, in: 0...168)
+                            Stepper(L10n.t("\(minutes) 分钟", "\(minutes) min"), value: $minutes, in: 0...59)
                         }
                         HStack(spacing: 6) {
                             quickDurationButton("1h", h: 1, m: 0)
@@ -164,7 +175,7 @@ struct QuotaEditorView: View {
                         }
                     } else {
                         DatePicker(
-                            "恢复时刻",
+                            L10n.t("恢复时刻", "Reset Time"),
                             selection: $exactDate,
                             in: Date()...,
                             displayedComponents: [.date, .hourAndMinute]
@@ -174,14 +185,16 @@ struct QuotaEditorView: View {
             }
 
             HStack {
-                Button("清空显示", role: .destructive) {
-                    if !onClear() { scanMessage = "无法更新用量配置文件。" }
+                Button(L10n.t("清空显示", "Clear"), role: .destructive) {
+                    if !onClear() {
+                        scanMessage = L10n.t("无法更新用量配置文件。", "Failed to update usage configuration file.")
+                    }
                 }
                 .disabled(isReading)
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L10n.t("取消", "Cancel"), action: onClose)
                     .keyboardShortcut(.cancelAction)
-                Button("保存手动值") {
+                Button(L10n.t("保存手动值", "Save")) {
                     save()
                 }
                 .disabled(isReading)
@@ -221,7 +234,7 @@ struct QuotaEditorView: View {
             resetAt = nil
         }
         if !onSave(Int(remainingPercent.rounded()), resetAt) {
-            scanMessage = "无法更新用量配置文件。"
+            scanMessage = L10n.t("无法更新用量配置文件。", "Failed to update usage configuration file.")
         }
     }
 }
@@ -245,7 +258,7 @@ final class QuotaEditorWindowPresenter {
             backing: .buffered,
             defer: false
         )
-        win.title = "\(provider.name) — 用量与恢复时间"
+        win.title = L10n.t("\(provider.name) — 用量与恢复时间", "\(provider.name) — Quota & Reset Time")
         win.isReleasedWhenClosed = false
         win.center()
 

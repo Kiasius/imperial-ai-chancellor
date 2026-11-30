@@ -52,20 +52,45 @@ struct PanelDragGrip: NSViewRepresentable {
     }
 }
 
+enum TabBarStyleSupport {
+    static var usesNativeGlassEffect: Bool {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+}
+
 private struct LegacyTranslucentBackdrop: NSViewRepresentable {
+    let glassStyle: GlassStyle
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = .underWindowBackground
         view.blendingMode = .behindWindow
         view.state = .active
-        view.alphaValue = 0.62
         view.wantsLayer = true
         view.layer?.cornerRadius = 14
         view.layer?.masksToBounds = true
+        applyStyle(to: view)
         return view
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        applyStyle(to: nsView)
+    }
+
+    private func applyStyle(to view: NSVisualEffectView) {
+        switch glassStyle {
+        case .clear:
+            view.material = .underWindowBackground
+            view.alphaValue = 0.64
+        case .regular:
+            view.material = .popover
+            view.alphaValue = 0.90
+        }
+    }
 }
 
 private struct QuotaRingView: View {
@@ -78,8 +103,11 @@ private struct QuotaRingView: View {
         HStack(spacing: 5) {
             ZStack {
                 Circle()
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(0.16))
+
+                Circle()
                     .strokeBorder(
-                        remainingPercent == 0 ? color.opacity(0.55) : Color.primary.opacity(0.16),
+                        remainingPercent == 0 ? color.opacity(0.62) : Color.primary.opacity(0.22),
                         lineWidth: 2.25
                     )
 
@@ -95,7 +123,7 @@ private struct QuotaRingView: View {
                 Text(remainingPercent.map { "\($0)%" } ?? "–")
                     .font(.system(size: 8.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(remainingPercent == nil ? Color.secondary : Color.primary)
+                    .foregroundStyle(remainingPercent == nil ? Color.primary.opacity(0.65) : Color.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.62)
                     .padding(.horizontal, 2.5)
@@ -105,13 +133,13 @@ private struct QuotaRingView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(label)
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Color.primary.opacity(0.86))
+                    .foregroundStyle(Color.primary.opacity(0.92))
 
                 if let countdown {
                     Text(countdown)
                         .font(.system(size: 9, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.80))
                 }
             }
             .lineLimit(1)
@@ -145,39 +173,44 @@ struct ProviderTabItemView: View {
         var parts: [String] = []
         if let pct = quota.effectiveRemainingPercent(now: now) {
             let label = quota.primaryLabel.isEmpty ? "" : "\(quota.primaryLabel) "
-            var s = "\(label)剩余：\(pct)%"
+            var s = L10n.t("\(label)剩余：\(pct)%", "\(label)Left: \(pct)%")
             if let clock = quota.formattedResetClock(now: now),
                let cd = quota.formattedCountdown(now: now) {
-                s += "（\(clock) 恢复，\(cd)）"
+                s += L10n.t("（\(clock) 恢复，\(cd)）", " (resets \(clock), \(cd))")
             }
             parts.append(s)
         } else if let primary = quota.primarySegmentText(now: now) {
             parts.append(primary)
         }
         if let wpct = quota.effectiveWeeklyRemainingPercent(now: now) {
-            var s = "\(quota.longWindowLabel)剩余：\(wpct)%"
+            var s = L10n.t("\(quota.longWindowLabel)剩余：\(wpct)%", "\(quota.longWindowLabel) Left: \(wpct)%")
             if let clock = quota.formattedWeeklyResetClock(now: now),
                let cd = quota.formattedWeeklyCountdown(now: now) {
-                s += "（\(clock) 恢复，\(cd)）"
+                s += L10n.t("（\(clock) 恢复，\(cd)）", " (resets \(clock), \(cd))")
             }
             parts.append(s)
         } else if let weekly = quota.weeklySegmentText(now: now) {
             parts.append(weekly)
         }
         if parts.isEmpty, !CodexQuotaReader.supports(provider), !GeminiQuotaReader.supports(provider) {
-            return "打开 Claude 的 Settings → Usage 页面 1 秒自动同步，或点击手动校准"
+            return L10n.t(
+                "打开 Claude 的 Settings → Usage 页面 1 秒自动同步，或点击手动校准",
+                "Open Claude Settings → Usage for automatic sync, or click to calibrate manually"
+            )
         }
         if quota.source == CodexQuotaReader.source, let updatedAt = quota.updatedAt {
-            parts.append("Codex 同步时间：\(updatedAt.formatted(date: .abbreviated, time: .shortened))")
+            let formatted = updatedAt.formatted(date: .abbreviated, time: .shortened)
+            parts.append(L10n.t("Codex 同步时间：\(formatted)", "Synced via Codex: \(formatted)"))
         } else if quota.source == GeminiQuotaReader.source, let updatedAt = quota.updatedAt {
-            parts.append("Antigravity CLI 同步时间：\(updatedAt.formatted(date: .abbreviated, time: .shortened))")
+            let formatted = updatedAt.formatted(date: .abbreviated, time: .shortened)
+            parts.append(L10n.t("Antigravity CLI 同步时间：\(formatted)", "Synced via Antigravity CLI: \(formatted)"))
         }
         if CodexQuotaReader.supports(provider) {
-            parts.append("点击可从 Codex 同步额度")
+            parts.append(L10n.t("点击可从 Codex 同步额度", "Click to sync from Codex"))
         } else if GeminiQuotaReader.supports(provider) {
-            parts.append("点击可从 Antigravity CLI 同步额度")
+            parts.append(L10n.t("点击可从 Antigravity CLI 同步额度", "Click to sync from Antigravity CLI"))
         } else {
-            parts.append("点击可校准")
+            parts.append(L10n.t("点击可校准", "Click to calibrate"))
         }
         return parts.joined(separator: "\n")
     }
@@ -191,26 +224,26 @@ struct ProviderTabItemView: View {
 
                     Text(provider.name)
                         .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.82))
+                        .foregroundStyle(isActive ? Color.primary : Color.primary.opacity(0.94))
                         .lineLimit(1)
 
                     if provider.kind == .web {
                         Image(systemName: "globe")
                             .font(.system(size: 9))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.primary.opacity(0.70))
                     }
 
                     Circle()
-                        .fill(isRunning ? Color.green : Color.secondary.opacity(0.35))
+                        .fill(isRunning ? Color.green : Color.secondary.opacity(0.42))
                         .frame(width: 6, height: 6)
 
                     if index < 9 {
                         Text("⌘\(index + 1)")
                             .font(.system(size: 9.5, weight: .medium, design: .rounded))
-                            .foregroundStyle(.secondary.opacity(0.75))
+                            .foregroundStyle(Color.primary.opacity(0.76))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                            .background(Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 4))
                     }
                 }
                 .contentShape(Rectangle())
@@ -227,7 +260,7 @@ struct ProviderTabItemView: View {
 
                         if primaryPercent != nil || primaryCountdown != nil {
                             QuotaRingView(
-                                label: quota.primaryLabel.isEmpty ? "剩余" : quota.primaryLabel,
+                                label: quota.primaryLabel.isEmpty ? L10n.t("剩余", "Left") : quota.primaryLabel,
                                 remainingPercent: primaryPercent,
                                 countdown: primaryCountdown,
                                 color: quota.statusColor(now: now)
@@ -244,15 +277,20 @@ struct ProviderTabItemView: View {
                         }
 
                         if quotaSummary == nil {
-                            QuotaRingView(label: "用量", remainingPercent: nil, countdown: nil, color: .secondary)
+                            QuotaRingView(
+                                label: L10n.t("用量", "Usage"),
+                                remainingPercent: nil,
+                                countdown: nil,
+                                color: .secondary
+                            )
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help(quotaTooltip)
-                .accessibilityLabel(Text("\(provider.name) 用量"))
-                .accessibilityValue(Text(quotaSummary ?? "暂无数据"))
+                .accessibilityLabel(Text(L10n.t("\(provider.name) 用量", "\(provider.name) Quota")))
+                .accessibilityValue(Text(quotaSummary ?? L10n.t("暂无数据", "No data")))
             }
         }
         .padding(.horizontal, 10)
@@ -261,25 +299,25 @@ struct ProviderTabItemView: View {
             RoundedRectangle(cornerRadius: 9)
                 .fill(
                     isActive
-                        ? provider.accentColor.opacity(0.22)
-                        : (isHovered ? Color.white.opacity(0.14) : Color.clear)
+                        ? provider.accentColor.opacity(0.24)
+                        : Color(nsColor: .windowBackgroundColor).opacity(isHovered ? 0.26 : 0.10)
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9)
                 .stroke(
-                    isActive ? provider.accentColor.opacity(0.58) : Color.clear,
-                    lineWidth: 1
+                    isActive ? provider.accentColor.opacity(0.60) : Color.primary.opacity(0.08),
+                    lineWidth: isActive ? 1 : 0.6
                 )
         )
         .onHover { hovering in
             isHovered = hovering
         }
         .contextMenu {
-            Button("切换到 \(provider.name)", action: onSelect)
-            Button("设置 / 读取用量与恢复时间…", action: onEditQuota)
+            Button(L10n.t("切换到 \(provider.name)", "Switch to \(provider.name)"), action: onSelect)
+            Button(L10n.t("设置 / 读取用量与恢复时间…", "View / Calibrate Quota…"), action: onEditQuota)
             Divider()
-            Button("移除此标签页", role: .destructive, action: onRemove)
+            Button(L10n.t("移除此标签页", "Remove Tab"), role: .destructive, action: onRemove)
         }
     }
 
@@ -337,7 +375,7 @@ struct TabBarView: View {
                 )
             }
             .frame(width: 48, height: 32)
-            .help("按住拖动整个 AI 工作区")
+            .help(L10n.t("按住拖动整个 AI 工作区", "Drag to move the entire AI workspace"))
 
             Divider()
                 .frame(height: 18)
@@ -368,7 +406,7 @@ struct TabBarView: View {
             if let hint = orchestrator.statusHint {
                 Text(hint)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.78))
                     .lineLimit(1)
                     .transition(.opacity)
             }
@@ -382,7 +420,7 @@ struct TabBarView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "exclamationmark.shield.fill")
                                 .font(.system(size: 11))
-                            Text("重新授权防遮挡")
+                            Text(L10n.t("重新授权防遮挡", "Grant Accessibility"))
                                 .font(.system(size: 11, weight: .medium))
                         }
                         .foregroundStyle(.orange)
@@ -391,7 +429,10 @@ struct TabBarView: View {
                         .background(Color.orange.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("点击自动清除旧版本失效签名记录并打开辅助功能设置，勾选一次即可永久防遮挡")
+                    .help(L10n.t(
+                        "点击自动清除旧版本失效签名记录并打开辅助功能设置，勾选一次即可永久防遮挡",
+                        "Reset stale Accessibility entry and open System Settings so windows align cleanly below the bar"
+                    ))
                 }
 
                 if orchestrator.effectiveStageManagerSafeMode {
@@ -399,7 +440,7 @@ struct TabBarView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.blue)
                         .padding(5)
-                        .help("已开启 Stage Manager 台前调度安全兼容模式")
+                        .help(L10n.t("已开启 Stage Manager 台前调度安全兼容模式", "Stage Manager Safe Mode active"))
                 }
 
                 Button {
@@ -407,41 +448,43 @@ struct TabBarView: View {
                 } label: {
                     Image(systemName: "rectangle.center.inset.filled")
                         .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.72))
                         .padding(5)
                 }
                 .buttonStyle(.plain)
-                .help("重新对齐当前 AI 窗口到统一画布")
+                .help(L10n.t("重新对齐当前 AI 窗口到统一画布", "Re-align current AI window to the unified canvas"))
 
                 Button {
                     orchestrator.togglePinVisible()
                 } label: {
                     Image(systemName: orchestrator.isPinnedVisible ? "pin.fill" : "pin")
                         .font(.system(size: 12))
-                        .foregroundStyle(orchestrator.isPinnedVisible ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(orchestrator.isPinnedVisible ? Color.accentColor : Color.primary.opacity(0.72))
                         .padding(5)
                 }
                 .buttonStyle(.plain)
-                .help(orchestrator.isPinnedVisible ? "已常驻显示顶部标签栏（点击取消）" : "常驻显示顶部标签栏")
+                .help(orchestrator.isPinnedVisible
+                    ? L10n.t("已常驻显示顶部标签栏（点击取消）", "Tab bar pinned visible (click to unpin)")
+                    : L10n.t("常驻显示顶部标签栏", "Pin tab bar visible"))
 
                 Button {
                     orchestrator.presentAddProvider()
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.8))
+                        .foregroundStyle(Color.primary.opacity(0.86))
                         .padding(5)
-                        .background(Color.primary.opacity(0.07), in: Circle())
+                        .background(Color.primary.opacity(0.10), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .help("添加新的 AI 应用或网页槽位")
+                .help(L10n.t("添加新的 AI 应用或网页槽位", "Add AI app or web slot"))
             }
         }
         .padding(.horizontal, 10)
         .frame(height: orchestrator.tabBarHeight)
         .background {
-            if #unavailable(macOS 26.0) {
-                LegacyTranslucentBackdrop()
+            if !TabBarStyleSupport.usesNativeGlassEffect {
+                LegacyTranslucentBackdrop(glassStyle: orchestrator.config.settings.glassStyle)
                     .overlay {
                         RoundedRectangle(cornerRadius: 14)
                             .stroke(

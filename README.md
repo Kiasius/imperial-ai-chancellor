@@ -17,6 +17,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Kiasius/imperial-ai-chancellor/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Kiasius/imperial-ai-chancellor/ci.yml?branch=main&style=flat-square&label=CI" /></a>
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B%20(Liquid%20Glass%20on%2026%2B)-111111?style=flat-square&logo=apple&logoColor=white" />
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white" />
   <img alt="Memory" src="https://img.shields.io/badge/Memory-~27%20MB-28CD72?style=flat-square" />
@@ -60,7 +61,7 @@ When you run ChatGPT, Gemini, and Claude side by side on macOS, each app opens w
 
 ## Features
 
-- **Clear Liquid Glass tab bar**: Uses native `NSGlassEffectView` (`.clear`) on macOS 26+, falling back to translucent `NSVisualEffectView` on macOS 14-15.
+- **Liquid Glass tab bar (Clear / Regular)**: Uses native `NSGlassEffectView` on macOS 26+ (falling back to translucent `NSVisualEffectView` on macOS 14-15), with a menu bar switch between Clear Liquid Glass and higher-contrast Regular Glass for dark or busy wallpapers.
 - **Space-aware auto-hide**: Listens to macOS Space switches and checks on-screen windows on the current desktop. The tab bar hides automatically when you swipe to another desktop, enter a fullscreen app, or switch to an unrelated app, and returns when you focus an AI app again (or press the pin icon to keep it visible).
 - **Live dual-ring quota and reset countdowns**:
   - Each ring shows remaining percentage inside the circle with the 5-hour and weekly reset countdowns beside it (`4h34m`, `3d20h`, etc.).
@@ -68,7 +69,7 @@ When you run ChatGPT, Gemini, and Claude side by side on macOS, each app opens w
   - **Gemini (Antigravity)**: Background sync via the official `agy --print /usage --output-format json` CLI bundled inside `Gemini.app` (zero model tokens).
   - **Claude and other apps**: Supports manual calibration, optional Accessibility reading of Claude's `Settings -> Usage` view, and hot-reloaded `config/usage.json` for external scripts or CLIs.
 - **Context-aware `⌘1`-`⌘9` shortcuts**: Binds `⌘1` through `⌘9` only while your AI workspace or tab bar is active, releasing them automatically in Safari, Chrome, Finder, and editors (global mode is available as a menu option). `⌃⌥Space` toggles the tab bar from anywhere.
-- **Automatic app discovery**: On first launch, scans `/Applications` and `~/Applications` for installed AI apps, supporting both `com.openai.chat` and `com.openai.codex`, Gemini / Antigravity, Claude, Perplexity, Poe, and Grok. Additional native `.app` bundles or web slots can be added via `+`.
+- **Automatic app discovery & Launch at Login**: On first launch, scans `/Applications` and `~/Applications` for installed AI apps, supporting both `com.openai.chat` and `com.openai.codex`, Gemini / Antigravity, Claude, Perplexity, Poe, and Grok. Additional native `.app` bundles or web slots can be added via `+`. Supports native macOS Launch at Login (`SMAppService`) and automatically matches English or Simplified Chinese to your system language.
 - **Small footprint**: Written in pure Swift with no third-party dependencies and no Xcode project required. Measured at ~27.3 MB physical memory footprint and 0.0% idle CPU.
 
 ---
@@ -76,6 +77,8 @@ When you run ChatGPT, Gemini, and Claude side by side on macOS, each app opens w
 ## Installation
 
 ### Download from Releases
+Prebuilt `.dmg` and `.zip` packages target Apple Silicon (`arm64`) Macs. Intel (`x86_64`) users can build natively from source below.
+
 1. Grab the latest `.dmg` or `.zip` from [GitHub Releases](../../releases).
 2. Move `Imperial AI Chancellor.app` to `/Applications`.
 3. Because public builds are not Apple-notarized, clear quarantine once before the first launch:

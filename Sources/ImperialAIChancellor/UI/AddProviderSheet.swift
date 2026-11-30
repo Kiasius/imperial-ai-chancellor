@@ -17,19 +17,19 @@ struct AddProviderSheetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("添加新的 AI 成员")
+            Text(L10n.t("添加新的 AI 成员", "Add AI Provider"))
                 .font(.headline)
 
-            Picker("接入方式", selection: $kind) {
-                Text("本地原生 Mac App").tag(ProviderKind.nativeApp)
-                Text("内置网页槽位 (WebView)").tag(ProviderKind.web)
+            Picker(L10n.t("接入方式", "Type"), selection: $kind) {
+                Text(L10n.t("本地原生 Mac App", "Native Mac App")).tag(ProviderKind.nativeApp)
+                Text(L10n.t("内置网页槽位 (WebView)", "Web Slot (WebView)")).tag(ProviderKind.web)
             }
             .pickerStyle(.segmented)
 
             if kind == .nativeApp {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(appPath.isEmpty ? "尚未选择 .app 应用" : appPath)
+                        Text(appPath.isEmpty ? L10n.t("尚未选择 .app 应用", "No .app selected yet") : appPath)
                             .font(.caption)
                             .foregroundStyle(appPath.isEmpty ? .secondary : .primary)
                             .lineLimit(1)
@@ -41,7 +41,7 @@ struct AddProviderSheetView: View {
                         }
                     }
                     Spacer()
-                    Button("选择应用…") {
+                    Button(L10n.t("选择应用…", "Choose App…")) {
                         pickApplication()
                     }
                 }
@@ -49,7 +49,7 @@ struct AddProviderSheetView: View {
                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("网址 (URL)")
+                    Text(L10n.t("网址 (URL)", "URL"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     TextField("https://chat.deepseek.com", text: $url)
@@ -58,15 +58,15 @@ struct AddProviderSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("标签页显示名称")
+                Text(L10n.t("标签页显示名称", "Tab Display Name"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("例如：Grok / Kimi / Cursor", text: $name)
+                TextField(L10n.t("例如：Grok / Kimi / Cursor", "e.g. Grok / Perplexity / Cursor"), text: $name)
                     .textFieldStyle(.roundedBorder)
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("主题标记色")
+                Text(L10n.t("主题标记色", "Accent Color"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -94,9 +94,9 @@ struct AddProviderSheetView: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onCancel)
+                Button(L10n.t("取消", "Cancel"), action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("添加标签页") {
+                Button(L10n.t("添加标签页", "Add Tab")) {
                     submit()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -110,7 +110,7 @@ struct AddProviderSheetView: View {
 
     private func pickApplication() {
         let panel = NSOpenPanel()
-        panel.title = "选择要接入的 AI 桌面应用"
+        panel.title = L10n.t("选择要接入的 AI 桌面应用", "Choose a macOS AI Application")
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.applicationBundle]
         panel.allowsMultipleSelection = false
@@ -136,7 +136,7 @@ struct AddProviderSheetView: View {
     private func submit() {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
-            errorMessage = "请填写标签页显示名称。"
+            errorMessage = L10n.t("请填写标签页显示名称。", "Please enter a tab display name.")
             return
         }
 
@@ -149,7 +149,7 @@ struct AddProviderSheetView: View {
         switch kind {
         case .nativeApp:
             guard !appPath.isEmpty || !bundleId.isEmpty else {
-                errorMessage = "请先选择一个本机 .app 应用。"
+                errorMessage = L10n.t("请先选择一个本机 .app 应用。", "Please choose a local .app bundle first.")
                 return
             }
             onAdd(AIProvider(
@@ -166,7 +166,7 @@ struct AddProviderSheetView: View {
         case .web:
             let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let parsed = URL(string: trimmedURL), parsed.scheme?.hasPrefix("http") == true else {
-                errorMessage = "请输入合法的 http/https 网址。"
+                errorMessage = L10n.t("请输入合法的 http/https 网址。", "Please enter a valid http/https URL.")
                 return
             }
             onAdd(AIProvider(
@@ -201,7 +201,7 @@ final class AddProviderWindowPresenter {
             backing: .buffered,
             defer: false
         )
-        win.title = "Imperial AI Chancellor — 添加 AI"
+        win.title = L10n.t("Imperial AI Chancellor — 添加 AI", "Imperial AI Chancellor — Add Provider")
         win.isReleasedWhenClosed = false
         win.center()
 

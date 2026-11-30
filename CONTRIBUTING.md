@@ -15,6 +15,7 @@ Requires macOS 14+ and Apple Command Line Tools (`xcode-select --install`):
 # Optional: create a local signing certificate so macOS preserves Accessibility permission across rebuilds
 ./scripts/setup-signing-cert.sh
 
+./scripts/run-tests.sh
 ./scripts/build-app.sh
 ```
 
@@ -23,10 +24,10 @@ Requires macOS 14+ and Apple Command Line Tools (`xcode-select --install`):
 2. Use only official local CLIs, documented status hooks, or user-configured endpoints. Do not scrape or decrypt private third-party cookies or Keychain entries.
 3. Return a `ProviderQuota` with `remainingPercent`, `resetAt`, `weeklyRemainingPercent`, `weeklyResetAt`, `source`, and `updatedAt`.
 4. Wire it into `Core/WindowOrchestrator.swift`, `UI/QuotaEditorWindow.swift`, and `UI/TabBarView.swift`.
-5. Run `./scripts/build-app.sh` to verify a clean release build with zero warnings.
+5. Run `./scripts/run-tests.sh` and `./scripts/build-app.sh` to verify tests pass and the release build has zero warnings.
 
 ## Packaging a Release
 ```bash
-VERSION=0.4.0 ./scripts/package-release.sh
+VERSION=0.5.0 ./scripts/package-release.sh
 ```
 Generates stripped `.zip`, `.dmg`, and `SHA256SUMS.txt` artifacts in `dist/`.

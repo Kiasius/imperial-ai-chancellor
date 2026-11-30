@@ -15,17 +15,32 @@ enum LayoutMode: String, Codable, CaseIterable, Sendable {
     var displayName: String {
         switch self {
         case .auto:
-            return "自动适配 (推荐)"
+            return L10n.t("自动适配 (推荐)", "Auto (Recommended)")
         case .classic:
-            return "经典贴合模式"
+            return L10n.t("经典贴合模式", "Classic Docking Mode")
         case .stageManagerSafe:
-            return "台前调度安全模式"
+            return L10n.t("台前调度安全模式", "Stage Manager Safe Mode")
+        }
+    }
+}
+
+enum GlassStyle: String, Codable, CaseIterable, Sendable {
+    case clear
+    case regular
+
+    var displayName: String {
+        switch self {
+        case .clear:
+            return L10n.t("清透液态玻璃 (Clear)", "Clear Liquid Glass")
+        case .regular:
+            return L10n.t("标准磨砂玻璃 (更清晰)", "Regular Glass (Higher Contrast)")
         }
     }
 }
 
 struct ChancellorSettings: Codable, Equatable, Sendable {
     var layoutMode: LayoutMode
+    var glassStyle: GlassStyle
     var autoHideWhenUnrelatedAppActive: Bool
     var autoAlignWindows: Bool
     var globalCommandShortcuts: Bool
@@ -34,6 +49,7 @@ struct ChancellorSettings: Codable, Equatable, Sendable {
 
     static let `default` = ChancellorSettings(
         layoutMode: .auto,
+        glassStyle: .clear,
         autoHideWhenUnrelatedAppActive: true,
         autoAlignWindows: true,
         globalCommandShortcuts: false,
@@ -43,6 +59,7 @@ struct ChancellorSettings: Codable, Equatable, Sendable {
 
     init(
         layoutMode: LayoutMode,
+        glassStyle: GlassStyle = .clear,
         autoHideWhenUnrelatedAppActive: Bool,
         autoAlignWindows: Bool,
         globalCommandShortcuts: Bool = false,
@@ -50,6 +67,7 @@ struct ChancellorSettings: Codable, Equatable, Sendable {
         stageManagerLeftMargin: Double
     ) {
         self.layoutMode = layoutMode
+        self.glassStyle = glassStyle
         self.autoHideWhenUnrelatedAppActive = autoHideWhenUnrelatedAppActive
         self.autoAlignWindows = autoAlignWindows
         self.globalCommandShortcuts = globalCommandShortcuts
@@ -60,6 +78,7 @@ struct ChancellorSettings: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .auto
+        glassStyle = try c.decodeIfPresent(GlassStyle.self, forKey: .glassStyle) ?? .clear
         autoHideWhenUnrelatedAppActive = try c.decodeIfPresent(Bool.self, forKey: .autoHideWhenUnrelatedAppActive) ?? true
         autoAlignWindows = try c.decodeIfPresent(Bool.self, forKey: .autoAlignWindows) ?? true
         globalCommandShortcuts = try c.decodeIfPresent(Bool.self, forKey: .globalCommandShortcuts) ?? false

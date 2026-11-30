@@ -66,6 +66,7 @@ final class WindowOrchestrator: ObservableObject {
     private var manualSummonGraceUntil: Date = Date().addingTimeInterval(15)
 
     var onCommandHotkeysShouldUpdate: ((Bool) -> Void)?
+    var onGlassStyleChanged: ((GlassStyle) -> Void)?
 
     var enabledProviders: [AIProvider] {
         config.providers.filter { $0.enabled }
@@ -144,8 +145,9 @@ final class WindowOrchestrator: ObservableObject {
         lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
         refreshEnvironmentState()
         notifyCommandHotkeyPolicy()
+        onGlassStyleChanged?(config.settings.glassStyle)
         if showHint {
-            statusHint = "配置已重新加载"
+            statusHint = L10n.t("配置已重新加载", "Configuration reloaded")
             clearHintSoon()
         }
     }
@@ -156,6 +158,27 @@ final class WindowOrchestrator: ObservableObject {
         if isTabBarVisible {
             alignActiveWindowToWorkspace()
         }
+    }
+
+    func updateGlassStyle(_ style: GlassStyle) {
+        mutateSettings { $0.glassStyle = style }
+        onGlassStyleChanged?(style)
+    }
+
+    func toggleLaunchAtLogin() {
+        let target = !LoginItemManager.isEnabled
+        do {
+            try LoginItemManager.setEnabled(target)
+            statusHint = target
+                ? L10n.t("已开启开机自启动", "Launch at Login enabled")
+                : L10n.t("已关闭开机自启动", "Launch at Login disabled")
+        } catch {
+            statusHint = L10n.t(
+                "无法更改开机自启动，请将应用移至「应用程序」后重试",
+                "Could not update Launch at Login; move the app to /Applications and retry"
+            )
+        }
+        clearHintSoon()
     }
 
     func toggleAutoAlign() {
@@ -209,15 +232,15 @@ final class WindowOrchestrator: ObservableObject {
         var latest = configStore.load()
         let newlyFound = ProviderDiscovery.newlyDiscoveredProviders(notIn: latest.providers)
         guard !newlyFound.isEmpty else {
-            statusHint = "已扫描，未发现新的 AI 应用"
+            statusHint = L10n.t("已扫描，未发现新的 AI 应用", "Scan complete — no new AI apps found")
             clearHintSoon()
             return
         }
         latest.providers.append(contentsOf: newlyFound)
         persistConfig(latest)
         refreshRunningApps()
-        let names = newlyFound.map(\.name).joined(separator: "、")
-        statusHint = "已自动发现：\(names)"
+        let names = newlyFound.map(\.name).joined(separator: L10n.t("、", ", "))
+        statusHint = L10n.t("已自动发现：\(names)", "Discovered: \(names)")
         clearHintSoon()
     }
 
@@ -232,7 +255,7 @@ final class WindowOrchestrator: ObservableObject {
             }
             NSWorkspace.shared.activateFileViewerSelecting([usageStore.usageURL])
         } catch {
-            statusHint = "无法创建用量配置文件"
+            statusHint = L10n.t("无法创建用量配置文件", "Unable to create usage.json")
             clearHintSoon()
         }
     }
@@ -270,7 +293,9 @@ final class WindowOrchestrator: ObservableObject {
             provider: provider,
             quota: current,
             onScanLive: { [weak self] in
-                guard let self else { return (nil, "内部状态不可用") }
+                guard let self else {
+                    return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
+                }
                 if CodexQuotaReader.supports(provider) { return await self.refreshCodexQuota(for: provider) }
                 if GeminiQuotaReader.supports(provider) { return await self.refreshGeminiQuota(for: provider) }
                 return self.scanVisibleQuotaNow(for: provider)
@@ -285,7 +310,7 @@ final class WindowOrchestrator: ObservableObject {
                         quota.source = "manual"
                         quota.updatedAt = Date()
                     }
-                    self.statusHint = "\(provider.name) 用量已更新"
+                    self.statusHint = L10n.t("\(provider.name) 用量已更新", "\(provider.name) quota updated")
                     self.clearHintSoon()
                     return true
                 } catch {
@@ -308,7 +333,9 @@ final class WindowOrchestrator: ObservableObject {
 
     private func refreshCodexQuota(for provider: AIProvider) async -> (ProviderQuota?, String) {
         if let request = codexQuotaRequest {
-            guard request.providerID == provider.id else { return (nil, "正在读取另一个 Codex 标签，请稍后重试。") }
+            guard request.providerID == provider.id else {
+                return (nil, L10n.t("正在读取另一个 Codex 标签，请稍后重试。", "Another Codex tab is currently syncing. Please try again shortly."))
+            }
             return await request.task.value
         }
         let startedAt = Date()
@@ -316,10 +343,12 @@ final class WindowOrchestrator: ObservableObject {
 
         let appURL = runningApp(for: provider)?.bundleURL ?? provider.resolvedAppURL
         guard let appURL, let executable = CodexQuotaReader.executable(in: appURL) else {
-            return (nil, "未找到 Codex CLI，请检查 ChatGPT 桌面应用的安装。")
+            return (nil, L10n.t("未找到 Codex CLI，请检查 ChatGPT 桌面应用的安装。", "Codex CLI not found. Check your ChatGPT desktop installation."))
         }
         let task = Task { @MainActor [weak self] () -> (ProviderQuota?, String) in
-            guard let self else { return (nil, "内部状态不可用") }
+            guard let self else {
+                return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
+            }
             defer { self.codexQuotaRequest = nil }
             let fetched: ProviderQuota
             do {
@@ -330,7 +359,9 @@ final class WindowOrchestrator: ObservableObject {
                 return (nil, error.localizedDescription)
             }
 
-            guard self.enabledProviders.contains(provider) else { return (nil, "ChatGPT 标签已变更，请重试。") }
+            guard self.enabledProviders.contains(provider) else {
+                return (nil, L10n.t("ChatGPT 标签已变更，请重试。", "ChatGPT tab changed. Please try again."))
+            }
             do {
                 let saved = try self.mutateQuota(for: provider.id) { quota in
                     // Preserve a newer edit made while this request was in flight.
@@ -338,7 +369,7 @@ final class WindowOrchestrator: ObservableObject {
                     quota = fetched
                 }
                 guard saved == fetched else {
-                    return (nil, "用量已在读取期间更新，请再试一次。")
+                    return (nil, L10n.t("用量已在读取期间更新，请再试一次。", "Quota was updated while syncing. Please try again."))
                 }
                 let now = Date()
                 let nextReset = [saved.resetAt, saved.weeklyResetAt].compactMap { $0 }
@@ -348,9 +379,10 @@ final class WindowOrchestrator: ObservableObject {
                         self.nextCodexQuotaRefreshAt, max(nextReset, now.addingTimeInterval(10))
                     )
                 }
-                return (saved, "已从 Codex 同步。\(saved.compactPillText() ?? "")")
+                let summary = saved.compactPillText() ?? ""
+                return (saved, L10n.t("已从 Codex 同步。\(summary)", "Synced from Codex. \(summary)"))
             } catch {
-                return (nil, "已读到 Codex 额度，但无法写入用量配置文件。")
+                return (nil, L10n.t("已读到 Codex 额度，但无法写入用量配置文件。", "Read Codex quota, but failed to write usage.json."))
             }
         }
         codexQuotaRequest = (provider.id, task)
@@ -365,7 +397,9 @@ final class WindowOrchestrator: ObservableObject {
 
     private func refreshGeminiQuota(for provider: AIProvider) async -> (ProviderQuota?, String) {
         if let request = geminiQuotaRequest {
-            guard request.providerID == provider.id else { return (nil, "正在读取另一个 Gemini 标签，请稍后重试。") }
+            guard request.providerID == provider.id else {
+                return (nil, L10n.t("正在读取另一个 Gemini 标签，请稍后重试。", "Another Gemini tab is currently syncing. Please try again shortly."))
+            }
             return await request.task.value
         }
         let startedAt = Date()
@@ -373,11 +407,13 @@ final class WindowOrchestrator: ObservableObject {
 
         let appURL = runningApp(for: provider)?.bundleURL ?? provider.resolvedAppURL
         guard let appURL, let executable = GeminiQuotaReader.executable(in: appURL) else {
-            return (nil, "未找到 Antigravity CLI（agy），请检查 Gemini.app 安装。")
+            return (nil, L10n.t("未找到 Antigravity CLI（agy），请检查 Gemini.app 安装。", "Antigravity CLI (agy) not found. Check your Gemini.app installation."))
         }
 
         let task = Task { @MainActor [weak self] () -> (ProviderQuota?, String) in
-            guard let self else { return (nil, "内部状态不可用") }
+            guard let self else {
+                return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
+            }
             defer { self.geminiQuotaRequest = nil }
 
             let fetched: ProviderQuota
@@ -393,14 +429,16 @@ final class WindowOrchestrator: ObservableObject {
                 return (nil, error.localizedDescription)
             }
 
-            guard self.enabledProviders.contains(provider) else { return (nil, "Gemini 标签已变更，请重试。") }
+            guard self.enabledProviders.contains(provider) else {
+                return (nil, L10n.t("Gemini 标签已变更，请重试。", "Gemini tab changed. Please try again."))
+            }
             do {
                 let saved = try self.mutateQuota(for: provider.id) { quota in
                     guard (quota.updatedAt ?? .distantPast) <= startedAt else { return }
                     quota = fetched
                 }
                 guard saved == fetched else {
-                    return (nil, "用量已在读取期间更新，请再试一次。")
+                    return (nil, L10n.t("用量已在读取期间更新，请再试一次。", "Quota was updated while syncing. Please try again."))
                 }
                 let now = Date()
                 let nextReset = [saved.resetAt, saved.weeklyResetAt].compactMap { $0 }
@@ -410,9 +448,10 @@ final class WindowOrchestrator: ObservableObject {
                         self.nextGeminiQuotaRefreshAt, max(nextReset, now.addingTimeInterval(10))
                     )
                 }
-                return (saved, "已从 Antigravity CLI 同步。\(saved.compactPillText() ?? "")")
+                let summary = saved.compactPillText() ?? ""
+                return (saved, L10n.t("已从 Antigravity CLI 同步。\(summary)", "Synced from Antigravity CLI. \(summary)"))
             } catch {
-                return (nil, "已读到 Gemini 额度，但无法写入用量配置文件。")
+                return (nil, L10n.t("已读到 Gemini 额度，但无法写入用量配置文件。", "Read Gemini quota, but failed to write usage.json."))
             }
         }
         geminiQuotaRequest = (provider.id, task)
@@ -427,26 +466,42 @@ final class WindowOrchestrator: ObservableObject {
 
     func scanVisibleQuotaNow(for provider: AIProvider) -> (ProviderQuota?, String) {
         guard provider.id == "gemini" || provider.id == "claude" else {
-            return (nil, "此标签暂未接入自动读取，可手动填写额度。")
+            return (nil, L10n.t("此标签暂未接入自动读取，可手动填写额度。", "Auto-sync is not configured for this tab. Enter values manually below."))
         }
         guard isAccessibilityTrusted else {
-            return (nil, "需要先授予辅助功能权限，才能读取 \(provider.name) 界面上显示的额度信息。")
+            return (nil, L10n.t(
+                "需要先授予辅助功能权限，才能读取 \(provider.name) 界面上显示的额度信息。",
+                "Grant Accessibility permission first to read quota labels from \(provider.name)."
+            ))
         }
         guard let app = runningApp(for: provider) else {
-            return (nil, "\(provider.name) 当前尚未运行，请先打开 \(provider.name)。")
+            return (nil, L10n.t(
+                "\(provider.name) 当前尚未运行，请先打开 \(provider.name)。",
+                "\(provider.name) is not running. Open \(provider.name) first."
+            ))
         }
         guard let match = QuotaInspector.inspectVisibleQuota(for: app.processIdentifier, providerId: provider.id) else {
             if provider.id == "claude" {
-                return (nil, "未检测到 Claude 用量页。请先在 Claude 内打开 Settings → Usage 页面停留 1~2 秒即可自动同步，或在下方手动校准。")
+                return (nil, L10n.t(
+                    "未检测到 Claude 用量页。请先在 Claude 内打开 Settings → Usage 页面停留 1~2 秒即可自动同步，或在下方手动校准。",
+                    "Claude Usage page not detected. Open Settings → Usage inside Claude for 1–2 seconds to sync automatically, or set it manually below."
+                ))
             }
-            return (nil, "未检测到 View Usage 弹窗。请把鼠标移到 Gemini 模型菜单里的「View Usage >」停留 1~2 秒即可自动同步，或在下方手动校准。")
+            return (nil, L10n.t(
+                "未检测到 View Usage 弹窗。请把鼠标移到 Gemini 模型菜单里的「View Usage >」停留 1~2 秒即可自动同步，或在下方手动校准。",
+                "View Usage popover not detected. Hover over “View Usage >” in Gemini's model menu for 1–2 seconds to sync, or set it manually below."
+            ))
         }
 
         do {
             let merged = try mergeUIQuota(match, into: provider.id, resetTolerance: 0)
-            return (merged, "已从 \(provider.name) 同步。\(merged.compactPillText() ?? "")")
+            let summary = merged.compactPillText() ?? ""
+            return (merged, L10n.t("已从 \(provider.name) 同步。\(summary)", "Synced from \(provider.name). \(summary)"))
         } catch {
-            return (nil, "已读到 \(provider.name) 额度，但无法写入用量配置文件。")
+            return (nil, L10n.t(
+                "已读到 \(provider.name) 额度，但无法写入用量配置文件。",
+                "Read \(provider.name) quota, but failed to write usage.json."
+            ))
         }
     }
 
@@ -464,7 +519,7 @@ final class WindowOrchestrator: ObservableObject {
                 quota.weeklyResetAt = reset
             }
             quota.label = "5h"
-            quota.weeklyLabel = "周"
+            quota.weeklyLabel = L10n.t("周", "Wk")
             quota.source = "ax_live"
             if quota != previous { quota.updatedAt = Date() }
         }
@@ -507,7 +562,7 @@ final class WindowOrchestrator: ObservableObject {
         lastPassiveQuotaSyncAt[matched.id] = Date()
         let previous = quota(for: matched.id)
         if let saved = try? mergeUIQuota(match, into: matched.id, resetTolerance: 90), saved != previous {
-            statusHint = "\(matched.name) 用量已同步"
+            statusHint = L10n.t("\(matched.name) 用量已同步", "\(matched.name) quota synced")
             clearHintSoon()
         }
     }
@@ -553,7 +608,7 @@ final class WindowOrchestrator: ObservableObject {
                 initialDelayMs: useSafeMode ? 220 : 40
             )
         } else if let appURL = provider.resolvedAppURL {
-            statusHint = "正在启动 \(provider.name)…"
+            statusHint = L10n.t("正在启动 \(provider.name)…", "Launching \(provider.name)…")
             let requestID = tabSwitchRequestID
             let openConfig = NSWorkspace.OpenConfiguration()
             openConfig.activates = false
@@ -562,7 +617,10 @@ final class WindowOrchestrator: ObservableObject {
                     guard let self, self.tabSwitchRequestID == requestID,
                           self.activeProviderId == provider.id else { return }
                     if let error {
-                        self.statusHint = "启动 \(provider.name) 失败: \(error.localizedDescription)"
+                        self.statusHint = L10n.t(
+                            "启动 \(provider.name) 失败: \(error.localizedDescription)",
+                            "Failed to launch \(provider.name): \(error.localizedDescription)"
+                        )
                         self.isSwitchingTab = false
                         self.clearHintSoon()
                         return
@@ -582,7 +640,10 @@ final class WindowOrchestrator: ObservableObject {
                 }
             }
         } else {
-            statusHint = "未找到 \(provider.name) 应用，请检查 providers.json"
+            statusHint = L10n.t(
+                "未找到 \(provider.name) 应用，请检查 providers.json",
+                "\(provider.name) app not found. Check providers.json."
+            )
             isSwitchingTab = false
             clearHintSoon()
         }
@@ -677,7 +738,7 @@ final class WindowOrchestrator: ObservableObject {
                 NSWorkspace.shared.openApplication(at: url, configuration: openConfig)
             }
         }
-        statusHint = "已在后台唤醒全部原生 AI"
+        statusHint = L10n.t("已在后台唤醒全部原生 AI", "Launched all native AI apps in background")
         clearHintSoon()
     }
 
@@ -1207,7 +1268,7 @@ final class WindowOrchestrator: ObservableObject {
                 }
 
                 if !wasTrusted && self.isAccessibilityTrusted {
-                    self.statusHint = "辅助功能权限已生效"
+                    self.statusHint = L10n.t("辅助功能权限已生效", "Accessibility permission granted")
                     self.clearHintSoon()
                     self.alignActiveWindowToWorkspace()
                 }

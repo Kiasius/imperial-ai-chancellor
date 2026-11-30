@@ -21,8 +21,14 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("WebKit")
+                .linkedFramework("WebKit"),
+                .linkedFramework("ServiceManagement")
             ]
+        ),
+        .testTarget(
+            name: "ImperialAIChancellorTests",
+            dependencies: ["ImperialAIChancellor"],
+            path: "Tests/ImperialAIChancellorTests"
         )
     ]
 )

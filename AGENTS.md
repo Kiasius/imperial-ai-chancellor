@@ -11,8 +11,10 @@ Imperial AI Chancellor is a native macOS SwiftPM utility that orchestrates insta
 - `Package.swift` — Swift Package Manager manifest (Swift 6, macOS 14+, no `.xcodeproj`).
 - `Sources/ImperialAIChancellor/` — Swift + SwiftUI + AppKit source code:
   - `Models/` — Provider and quota models (`AIProvider.swift`, `UsageQuota.swift`).
-  - `Core/` — Accessibility (`AXUIElement`), coordinate conversion, Stage Manager detection, provider auto-discovery, window orchestration, CLI quota readers, and global hotkeys.
+  - `Core/` — Accessibility (`AXUIElement`), coordinate conversion, Stage Manager detection, localization (`L10n.swift`), Launch at Login (`LoginItemManager.swift`), provider auto-discovery, window orchestration, CLI quota readers, and global hotkeys.
   - `UI/` — Non-activating `NSPanel` tab bar, SwiftUI views, brand icon cache, quota editor, WebView slot, and Add Provider sheet.
+- `Tests/ImperialAIChancellorTests/` — Swift Testing unit tests for coordinate math, quota parsers, and config models.
+- `scripts/run-tests.sh` — Runs SwiftPM unit tests (works on both full Xcode and Command Line Tools-only setups).
 - `scripts/build-app.sh` — Builds and signs local `build/Imperial AI Chancellor.app`.
 - `scripts/package-release.sh` — Builds stripped public `.zip` / `.dmg` release artifacts in `dist/`.
 - `ARCHITECTURE.md` — Technical details on WindowServer, Accessibility coordinates, and Stage Manager handling.
@@ -35,5 +37,5 @@ Imperial AI Chancellor is a native macOS SwiftPM utility that orchestrates insta
 
 ## 4. Verification Workflow
 1. Read `AGENTS.md`, `ARCHITECTURE.md`, and `CHANGELOG.md` before making changes.
-2. Run `./scripts/build-app.sh` (or `swift build`) after code changes and confirm zero errors and warnings.
+2. Run `./scripts/run-tests.sh` and `./scripts/build-app.sh` (or `swift build`) after code changes and confirm zero errors and warnings.
 3. Update `CHANGELOG.md` for user-visible changes and keep commits focused.

@@ -33,11 +33,16 @@ enum CodexQuotaReader {
 
         var errorDescription: String? {
             switch self {
-            case .launch: "无法启动 Codex 用量服务。"
-            case .connection: "Codex 用量服务连接已中断。"
-            case .timeout: "读取 Codex 额度超时，请稍后重试。"
-            case .rejected: "Codex 未返回额度，请检查 ChatGPT 登录状态和网络连接。"
-            case .missingQuota: "当前 Codex 账户未返回可显示的额度。"
+            case .launch:
+                return L10n.t("无法启动 Codex 用量服务。", "Failed to start the Codex usage service.")
+            case .connection:
+                return L10n.t("Codex 用量服务连接已中断。", "Connection to the Codex usage service was interrupted.")
+            case .timeout:
+                return L10n.t("读取 Codex 额度超时，请稍后重试。", "Timed out reading Codex quota. Please try again.")
+            case .rejected:
+                return L10n.t("Codex 未返回额度，请检查 ChatGPT 登录状态和网络连接。", "Codex did not return quota data. Check your ChatGPT sign-in and network.")
+            case .missingQuota:
+                return L10n.t("当前 Codex 账户未返回可显示的额度。", "The signed-in Codex account returned no displayable quota.")
             }
         }
     }
@@ -79,7 +84,7 @@ enum CodexQuotaReader {
 
         func label(default fallback: String) -> String {
             guard let minutes = windowDurationMins, minutes > 0 else { return fallback }
-            if minutes == 10_080 { return "周" }
+            if minutes == 10_080 { return L10n.t("周", "Wk") }
             if minutes.isMultiple(of: 1440) { return "\(minutes / 1440)d" }
             if minutes.isMultiple(of: 60) { return "\(minutes / 60)h" }
             return "\(minutes)m"
@@ -169,9 +174,9 @@ enum CodexQuotaReader {
         guard short != nil || long != nil else { throw ReadError.missingQuota }
         return ProviderQuota(
             remainingPercent: short?.remainingPercent, resetAt: short?.reset,
-            label: short?.label(default: "短期"),
+            label: short?.label(default: L10n.t("短期", "Short")),
             weeklyRemainingPercent: long?.remainingPercent, weeklyResetAt: long?.reset,
-            weeklyLabel: long?.label(default: "长期"),
+            weeklyLabel: long?.label(default: L10n.t("长期", "Long")),
             source: source, updatedAt: Date(), usageURL: usagePage
         )
     }

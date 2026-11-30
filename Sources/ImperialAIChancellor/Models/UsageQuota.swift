@@ -17,10 +17,27 @@ struct ProviderQuota: Codable, Equatable, Sendable {
     var usageURL: String?
 
     var primaryLabel: String {
-        label.flatMap { $0.isEmpty ? nil : $0 } ?? (weeklyRemainingPercent != nil ? "5h" : "")
+        guard let label, !label.isEmpty else {
+            return weeklyRemainingPercent != nil ? "5h" : ""
+        }
+        if label == "短期" || label.lowercased() == "short" {
+            return L10n.t("短期", "Short")
+        }
+        return label
     }
 
-    var longWindowLabel: String { weeklyLabel ?? "周" }
+    var longWindowLabel: String {
+        guard let weeklyLabel, !weeklyLabel.isEmpty else {
+            return L10n.t("周", "Wk")
+        }
+        if weeklyLabel == "周" || weeklyLabel.lowercased() == "wk" {
+            return L10n.t("周", "Wk")
+        }
+        if weeklyLabel == "长期" || weeklyLabel.lowercased() == "long" {
+            return L10n.t("长期", "Long")
+        }
+        return weeklyLabel
+    }
 
     func effectiveRemainingPercent(now: Date = Date()) -> Int? {
         effectivePercent(remainingPercent, resetAt: resetAt, now: now)
@@ -105,8 +122,8 @@ struct ProviderQuota: Codable, Equatable, Sendable {
         guard let target else { return nil }
         let interval = target.timeIntervalSince(now)
         if interval <= 0 {
-            if awaitsLiveRefresh(after: target, now: now) { return "待同步" }
-            return isLiveCLISource ? nil : "已恢复"
+            if awaitsLiveRefresh(after: target, now: now) { return L10n.t("待同步", "Syncing") }
+            return isLiveCLISource ? nil : L10n.t("已恢复", "Reset")
         }
         let seconds = Int(interval)
         let days = seconds / 86400
@@ -130,7 +147,7 @@ struct ProviderQuota: Codable, Equatable, Sendable {
             fmt.dateFormat = "HH:mm"
         } else if let tomorrow = cal.date(byAdding: .day, value: 1, to: now),
                   cal.isDate(target, inSameDayAs: tomorrow) {
-            fmt.dateFormat = "明天 HH:mm"
+            fmt.dateFormat = L10n.t("明天 HH:mm", "'Tomorrow' HH:mm")
         } else {
             fmt.dateFormat = "MM/dd HH:mm"
         }

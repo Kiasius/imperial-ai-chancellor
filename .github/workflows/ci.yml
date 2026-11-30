@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Print Swift toolchain version
+        run: swift --version
+
+      - name: Build
+        run: swift build
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Validate scripts and JSON configs
+        run: |
+          bash -n scripts/build-app.sh
+          bash -n scripts/package-release.sh
+          bash -n scripts/run-tests.sh
+          python3 -m json.tool config/providers.json > /dev/null
+          python3 -m json.tool config/usage.example.json > /dev/null
