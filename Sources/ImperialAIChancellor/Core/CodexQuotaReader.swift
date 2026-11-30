@@ -4,8 +4,10 @@ import Foundation
 /// Reads the signed-in Codex account through the official App Server stdio protocol.
 enum CodexQuotaReader {
     static let bundleID = "com.openai.codex"
+    static let expectedTeamID = "2DC432GLL2"
     static let source = "codex_live"
     static let usagePage = "https://chatgpt.com/codex/settings/usage"
+    private static let maxBufferBytes = 1_048_576
 
     @MainActor
     static func supports(_ provider: AIProvider) -> Bool {
@@ -19,32 +21,59 @@ enum CodexQuotaReader {
     static func executable(in appURL: URL) -> URL? {
         guard Bundle(url: appURL)?.bundleIdentifier == bundleID else { return nil }
         let resources = appURL.appendingPathComponent("Contents/Resources")
-        return ["codex-cli/bin/codex", "codex"].map {
+        return [
+            "codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "codex",
+            "codex-cli/bin/codex"
+        ].map {
             resources.appendingPathComponent($0)
-        }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        }.first { BundleSecurityVerifier.isExecutableContained($0, inside: appURL) }
     }
 
-    enum ReadError: LocalizedError {
+    enum ReadError: LocalizedError, Equatable {
+        case untrustedBundle
         case launch
         case connection
         case timeout
+        case cancelled
         case rejected
+        case invalidOutput
         case missingQuota
 
         var errorDescription: String? {
             switch self {
+            case .untrustedBundle:
+                return L10n.t(
+                    "ChatGPT 应用签名校验未通过，已跳过自动执行内置 Codex CLI。",
+                    "ChatGPT bundle code-signature verification failed; skipped executing bundled Codex CLI."
+                )
             case .launch:
                 return L10n.t("无法启动 Codex 用量服务。", "Failed to start the Codex usage service.")
             case .connection:
                 return L10n.t("Codex 用量服务连接已中断。", "Connection to the Codex usage service was interrupted.")
             case .timeout:
                 return L10n.t("读取 Codex 额度超时，请稍后重试。", "Timed out reading Codex quota. Please try again.")
+            case .cancelled:
+                return L10n.t("已取消读取 Codex 额度。", "Codex quota sync was cancelled.")
             case .rejected:
                 return L10n.t("Codex 未返回额度，请检查 ChatGPT 登录状态和网络连接。", "Codex did not return quota data. Check your ChatGPT sign-in and network.")
+            case .invalidOutput:
+                return L10n.t("Codex 返回的数据格式不受支持，请稍后重试。", "Codex returned an unsupported response format. Please try again.")
             case .missingQuota:
                 return L10n.t("当前 Codex 账户未返回可显示的额度。", "The signed-in Codex account returned no displayable quota.")
             }
         }
+    }
+
+    private struct RPCError: Decodable {
+        let code: Int?
+        let message: String?
+    }
+
+    private struct EnvelopeHeader: Decodable {
+        let id: Int?
+        let method: String?
+        let error: RPCError?
     }
 
     private struct Reply: Decodable {
@@ -91,14 +120,88 @@ enum CodexQuotaReader {
         }
     }
 
-    // The pipes perform blocking work on a background task, with one deadline for the two requests.
-    static func read(executable: URL, timeout: TimeInterval = 20) throws -> ProviderQuota {
+    /// Parses a single JSON-RPC line for `expectedId`.
+    /// Returns `nil` for unrelated notifications or other IDs; throws immediately on matching-ID errors or schema mismatch.
+    static func parseRateLimitsLine(_ line: Data, expectedId: Int, now: Date = Date()) throws -> ProviderQuota? {
+        let decoder = JSONDecoder()
+        guard let header = try? decoder.decode(EnvelopeHeader.self, from: line),
+              header.id == expectedId,
+              header.method == nil else {
+            return nil
+        }
+        if header.error != nil {
+            throw ReadError.rejected
+        }
+        let reply: Reply
+        do {
+            reply = try decoder.decode(Reply.self, from: line)
+        } catch {
+            throw ReadError.invalidOutput
+        }
+        guard let limits = reply.result else {
+            throw ReadError.rejected
+        }
+        guard let bucket = limits.codex else {
+            throw ReadError.missingQuota
+        }
+
+        // Some plans may return a single weekly window in the primary slot.
+        let primaryIsWeekly = bucket.primary?.windowDurationMins == 10_080
+        let short = primaryIsWeekly ? bucket.secondary : bucket.primary
+        let long = primaryIsWeekly ? bucket.primary : bucket.secondary
+        guard short != nil || long != nil else { throw ReadError.missingQuota }
+        return ProviderQuota(
+            remainingPercent: short?.remainingPercent, resetAt: short?.reset,
+            label: short?.label(default: L10n.t("短期", "Short")),
+            weeklyRemainingPercent: long?.remainingPercent, weeklyResetAt: long?.reset,
+            weeklyLabel: long?.label(default: L10n.t("长期", "Long")),
+            source: source, weeklySource: long != nil ? source : nil,
+            updatedAt: now, usageURL: usagePage
+        )
+    }
+
+    /// Parses an `initialize` ack line for `expectedId`.
+    /// Returns `true` on matching valid ack, `false` for unrelated lines, or throws on matching-ID error.
+    private static func isInitializeReply(_ line: Data, expectedId: Int) throws -> Bool {
+        let decoder = JSONDecoder()
+        guard let header = try? decoder.decode(EnvelopeHeader.self, from: line),
+              header.id == expectedId,
+              header.method == nil else {
+            return false
+        }
+        if header.error != nil {
+            throw ReadError.rejected
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            throw ReadError.invalidOutput
+        }
+        guard obj["result"] != nil else {
+            throw ReadError.rejected
+        }
+        return true
+    }
+
+    // The pipes perform blocking work on a background task, with one monotonic deadline for the whole session.
+    static func read(executable: URL, appURL: URL? = nil, timeout: TimeInterval = 20) throws -> ProviderQuota {
+        if Task.isCancelled { throw ReadError.cancelled }
+
+        if let appURL {
+            guard BundleSecurityVerifier.verifyVendorBundle(
+                appURL: appURL,
+                containing: executable,
+                expectedTeamID: expectedTeamID
+            ) else {
+                throw ReadError.untrustedBundle
+            }
+        }
+
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("imperial-codex-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
         )
         defer { try? FileManager.default.removeItem(at: directory) }
+
         // Keep this short-lived process's databases and logs separate from the desktop app.
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
@@ -126,58 +229,101 @@ enum CodexQuotaReader {
 
         let deadline = DispatchTime.now() + timeout
         var response = Data()
-        let decoder = JSONDecoder()
         let stdout = output.fileHandleForReading.fileDescriptor
 
-        func waitForReply(id: Int) throws -> RateLimits {
-            while DispatchTime.now() < deadline {
+        func writeAll(_ payload: Data) throws {
+            let fd = writer.fileDescriptor
+            let flags = fcntl(fd, F_GETFL)
+            if flags != -1 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+            defer {
+                if flags != -1 {
+                    _ = fcntl(fd, F_SETFL, flags)
+                }
+            }
+
+            var written = 0
+            try payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while written < payload.count {
+                    if Task.isCancelled { throw ReadError.cancelled }
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    if nowNs >= deadline.uptimeNanoseconds { throw ReadError.timeout }
+                    let remainingMs = Int32(min(200, max(1, (deadline.uptimeNanoseconds - nowNs + 999_999) / 1_000_000)))
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let ready = poll(&pfd, 1, remainingMs)
+                    if ready == 0 { continue }
+                    if ready < 0 {
+                        if errno == EINTR { continue }
+                        throw ReadError.connection
+                    }
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        throw ReadError.connection
+                    }
+                    let n = Darwin.write(fd, base.advanced(by: written), payload.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                        continue
+                    } else {
+                        throw ReadError.connection
+                    }
+                }
+            }
+        }
+
+        func readLinesUntil<T>(_ matcher: (Data) throws -> T?) throws -> T {
+            while true {
+                if Task.isCancelled { throw ReadError.cancelled }
                 while let newline = response.firstIndex(of: 10) {
-                    let line = response.prefix(upTo: newline)
+                    let line = Data(response.prefix(upTo: newline))
                     response.removeFirst(line.count + 1)
-                    guard let reply = try? decoder.decode(Reply.self, from: line),
-                          reply.id == id, reply.method == nil else { continue }
-                    guard let result = reply.result else { throw ReadError.rejected }
-                    return result
+                    if let matched = try matcher(line) {
+                        return matched
+                    }
                 }
 
-                var descriptor = pollfd(fd: stdout, events: Int16(POLLIN), revents: 0)
-                let remaining = deadline.uptimeNanoseconds - min(
-                    deadline.uptimeNanoseconds, DispatchTime.now().uptimeNanoseconds
-                )
-                let ready = poll(&descriptor, 1, Int32((remaining + 999_999) / 1_000_000))
-                if ready == 0 { throw ReadError.timeout }
-                if ready < 0 && errno == EINTR { continue }
-                guard ready > 0 else { throw ReadError.connection }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs >= deadline.uptimeNanoseconds { throw ReadError.timeout }
+                let remainingMs = Int32(min(200, max(1, (deadline.uptimeNanoseconds - nowNs + 999_999) / 1_000_000)))
+
+                var descriptor = pollfd(fd: stdout, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+                let ready = poll(&descriptor, 1, remainingMs)
+                if ready == 0 { continue }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    throw ReadError.connection
+                }
+                if (descriptor.revents & Int16(POLLNVAL | POLLERR)) != 0 {
+                    throw ReadError.connection
+                }
+
                 var bytes = [UInt8](repeating: 0, count: 4096)
                 let count = Darwin.read(stdout, &bytes, bytes.count)
                 if count < 0 && errno == EINTR { continue }
-                guard count > 0, response.count + count <= 1_048_576 else { throw ReadError.connection }
+                guard count > 0, response.count + count <= maxBufferBytes else {
+                    throw ReadError.connection
+                }
                 response.append(contentsOf: bytes.prefix(count))
             }
-            throw ReadError.timeout
         }
 
-        try writer.write(contentsOf: Data(("""
+        try writeAll(Data(("""
         {"id":0,"method":"initialize","params":{"clientInfo":{"name":"imperial_ai_chancellor","title":"Imperial AI Chancellor","version":"1.0"}}}
         """ + "\n").utf8))
-        _ = try waitForReply(id: 0)
-        try writer.write(contentsOf: Data(("""
+
+        _ = try readLinesUntil { line -> Bool? in
+            try isInitializeReply(line, expectedId: 0) ? true : nil
+        }
+
+        try writeAll(Data(("""
         {"method":"initialized"}
         {"id":1,"method":"account/rateLimits/read"}
         """ + "\n").utf8))
-        guard let bucket = try waitForReply(id: 1).codex else { throw ReadError.missingQuota }
 
-        // Some plans may return a single weekly window in the primary slot.
-        let primaryIsWeekly = bucket.primary?.windowDurationMins == 10_080
-        let short = primaryIsWeekly ? bucket.secondary : bucket.primary
-        let long = primaryIsWeekly ? bucket.primary : bucket.secondary
-        guard short != nil || long != nil else { throw ReadError.missingQuota }
-        return ProviderQuota(
-            remainingPercent: short?.remainingPercent, resetAt: short?.reset,
-            label: short?.label(default: L10n.t("短期", "Short")),
-            weeklyRemainingPercent: long?.remainingPercent, weeklyResetAt: long?.reset,
-            weeklyLabel: long?.label(default: L10n.t("长期", "Long")),
-            source: source, updatedAt: Date(), usageURL: usagePage
-        )
+        return try readLinesUntil { line in
+            try parseRateLimitsLine(line, expectedId: 1)
+        }
     }
 }

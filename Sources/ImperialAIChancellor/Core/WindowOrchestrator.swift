@@ -7,7 +7,13 @@ final class WindowOrchestrator: ObservableObject {
     @Published private(set) var config: ChancellorConfig
     @Published private(set) var usageConfig: UsageConfig
     @Published private(set) var clockTick: Date = Date()
-    @Published private(set) var activeProviderId: String?
+    @Published private(set) var activeProviderId: String? {
+        didSet {
+            if activeProviderId != oldValue {
+                syncTimersForCurrentState()
+            }
+        }
+    }
     @Published private(set) var runningBundleIds: Set<String> = []
     @Published private(set) var isAccessibilityTrusted: Bool = false
     @Published private(set) var stageManagerState: StageManagerState = .init(isEnabled: false, isStripAutoHidden: false)
@@ -20,6 +26,11 @@ final class WindowOrchestrator: ObservableObject {
     private var _webWindowController: WebProviderWindowController?
     private lazy var addProviderPresenter = AddProviderWindowPresenter()
     private lazy var quotaEditorPresenter = QuotaEditorWindowPresenter()
+
+    // Cached provider metadata (recomputed only when config or running/installed apps change)
+    private var codexSupportedIds: Set<String> = []
+    private var geminiSupportedIds: Set<String> = []
+    private var cachedResolvedAppPaths: [String: String] = [:]
 
     private var isWebWindowVisible: Bool {
         _webWindowController?.isVisible == true
@@ -40,30 +51,43 @@ final class WindowOrchestrator: ObservableObject {
         return controller
     }
 
+    private struct OnScreenWindowInfo {
+        let pid: pid_t
+        let windowNumber: Int
+        let frame: NSRect
+    }
+
     private var tabBarPanel: TabBarPanel?
     private var workspaceFrame: NSRect = .zero
     private var hasCustomDraggedWorkspace: Bool = false
     private var isDraggingTabBar: Bool = false
     private var isSwitchingTab: Bool = false
+    private var isManagedContextFrontmost: Bool = false
+    private var isManuallyHidden: Bool = false
+    private var manuallyHiddenBundleId: String?
     private var dragStartTabBarOrigin: NSPoint = .zero
     private var dragStartActiveWindowFrame: NSRect?
     private var dragActiveAXWindow: AXUIElement?
     private var trackingTimer: Timer?
     private var trustPollTimer: Timer?
+    private var trustPollInterval: TimeInterval = 0
     private var quotaPollTimer: Timer?
     private var uiQuotaScanTimer: Timer?
     private var trackingIdleTickCount: Int = 0
     private var lastPassiveQuotaSyncAt: [String: Date] = [:]
+    private var lastClaudeScanMissAt: Date = .distantPast
     private var codexQuotaRequest: (providerID: String, task: Task<(ProviderQuota?, String), Never>)?
     private var nextCodexQuotaRefreshAt: Date = .distantPast
     private var geminiQuotaRequest: (providerID: String, task: Task<(ProviderQuota?, String), Never>)?
     private var nextGeminiQuotaRefreshAt: Date = .distantPast
     private var switchTask: Task<Void, Never>?
+    private var clearHintTask: Task<Void, Never>?
     private var tabSwitchRequestID = UUID()
     private var lastOverlapCorrectionAt: Date = .distantPast
     private var lastLoadedConfigModDate: Date?
     private var lastLoadedUsageModDate: Date?
     private var manualSummonGraceUntil: Date = Date().addingTimeInterval(15)
+    private var workspaceObserverTokens: [NSObjectProtocol] = []
 
     var onCommandHotkeysShouldUpdate: ((Bool) -> Void)?
     var onGlassStyleChanged: ((GlassStyle) -> Void)?
@@ -73,7 +97,11 @@ final class WindowOrchestrator: ObservableObject {
     }
 
     var shouldEnableCommandNumberHotkeys: Bool {
-        config.settings.globalCommandShortcuts || isTabBarVisible
+        Self.shouldEnableCommandShortcuts(
+            globalEnabled: config.settings.globalCommandShortcuts,
+            isTabBarVisible: isTabBarVisible,
+            isManagedContextFrontmost: isManagedContextFrontmost
+        )
     }
 
     var effectiveStageManagerSafeMode: Bool {
@@ -92,21 +120,65 @@ final class WindowOrchestrator: ObservableObject {
     init(configStore: ConfigStore = ConfigStore()) {
         self.configStore = configStore
         self.usageStore = UsageStore(configURL: configStore.configURL)
-        self.config = configStore.load()
+        let loaded = configStore.loadOrInitialize()
+        self.config = loaded.config
         self.usageConfig = (try? self.usageStore.load()) ?? .empty
         self.lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
         self.lastLoadedUsageModDate = self.usageStore.modDate()
 
+        if loaded.error != nil {
+            self.statusHint = L10n.t(
+                "providers.json 解析失败，已保留默认配置（不会覆盖原文件）",
+                "Failed to parse providers.json; using fallback without overwriting disk"
+            )
+        }
+
+        rebuildProviderMetadataCache()
         refreshEnvironmentState()
+        updateManagedFrontmostState(app: NSWorkspace.shared.frontmostApplication)
         workspaceFrame = computeDefaultWorkspaceFrame()
 
         setupWorkspaceObservers()
-        startTimers()
+        syncTimersForCurrentState()
+    }
+
+    func shutdown() {
+        trackingTimer?.invalidate()
+        trackingTimer = nil
+        trustPollTimer?.invalidate()
+        trustPollTimer = nil
+        quotaPollTimer?.invalidate()
+        quotaPollTimer = nil
+        uiQuotaScanTimer?.invalidate()
+        uiQuotaScanTimer = nil
+        switchTask?.cancel()
+        clearHintTask?.cancel()
+        codexQuotaRequest?.task.cancel()
+        codexQuotaRequest = nil
+        geminiQuotaRequest?.task.cancel()
+        geminiQuotaRequest = nil
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in workspaceObserverTokens {
+            nc.removeObserver(token)
+        }
+        workspaceObserverTokens.removeAll()
     }
 
     var activeProvider: AIProvider? {
         guard let activeProviderId else { return nil }
         return enabledProviders.first { $0.id == activeProviderId }
+    }
+
+    func supportsCodexQuota(for providerId: String) -> Bool {
+        codexSupportedIds.contains(providerId)
+    }
+
+    func supportsGeminiQuota(for providerId: String) -> Bool {
+        geminiSupportedIds.contains(providerId)
+    }
+
+    func cachedAppPath(for providerId: String) -> String? {
+        cachedResolvedAppPaths[providerId]
     }
 
     func attach(tabBarPanel: TabBarPanel) {
@@ -120,40 +192,183 @@ final class WindowOrchestrator: ObservableObject {
         }
     }
 
+    // MARK: - Pure Testable Helpers
+
+    nonisolated static func shouldMergeFetchedQuota(
+        currentOnDisk: ProviderQuota?,
+        baseline: ProviderQuota?
+    ) -> Bool {
+        (currentOnDisk ?? ProviderQuota()) == (baseline ?? ProviderQuota())
+    }
+
+    nonisolated static func shouldEnableCommandShortcuts(
+        globalEnabled: Bool,
+        isTabBarVisible: Bool,
+        isManagedContextFrontmost: Bool
+    ) -> Bool {
+        globalEnabled || (isTabBarVisible && isManagedContextFrontmost)
+    }
+
+    nonisolated static func shouldAutoRecoverVisibility(
+        isTabBarVisible: Bool,
+        isManuallyHidden: Bool,
+        frontmostBundleId: String?,
+        manuallyHiddenBundleId: String?
+    ) -> Bool {
+        guard !isTabBarVisible else { return false }
+        if isManuallyHidden {
+            if let hiddenBid = manuallyHiddenBundleId, let frontBid = frontmostBundleId, hiddenBid == frontBid {
+                return false
+            }
+            if manuallyHiddenBundleId == nil {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Two-pass provider matching: Pass 1 checks exact configured `appPath` or primary `bundleId`;
+    /// Pass 2 checks `alternateBundleIds` ONLY if no enabled provider claimed the app in Pass 1.
+    nonisolated static func bestMatchingProvider(
+        in providers: [AIProvider],
+        bundleId: String?,
+        bundlePath: String?
+    ) -> AIProvider? {
+        let stdBundlePath = bundlePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+
+        // Pass 1: exact path or primary bundle ID
+        for provider in providers where provider.kind == .nativeApp {
+            if let appPath = provider.appPath,
+               let stdBundlePath,
+               URL(fileURLWithPath: appPath).standardizedFileURL.path == stdBundlePath {
+                return provider
+            }
+            if let bid = bundleId, !bid.isEmpty, provider.bundleId == bid {
+                return provider
+            }
+        }
+
+        // Pass 2: fallback alternateBundleIds
+        if let bid = bundleId, !bid.isEmpty {
+            for provider in providers where provider.kind == .nativeApp {
+                if let alternates = provider.alternateBundleIds, alternates.contains(bid) {
+                    return provider
+                }
+            }
+        }
+        return nil
+    }
+
     // MARK: - Config Management
 
     private static func fileModDate(at url: URL) -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
     }
 
-    private func persistConfig(_ updated: ChancellorConfig) {
-        config = updated
-        configStore.save(updated)
-        lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
+    private func rebuildProviderMetadataCache() {
+        var codexSet: Set<String> = []
+        var geminiSet: Set<String> = []
+        var pathMap: [String: String] = [:]
+
+        for provider in config.providers where provider.kind == .nativeApp {
+            if let url = provider.resolvedAppURL {
+                pathMap[provider.id] = url.path
+            }
+            if CodexQuotaReader.supports(provider) {
+                codexSet.insert(provider.id)
+            }
+            if GeminiQuotaReader.supports(provider) {
+                geminiSet.insert(provider.id)
+            }
+        }
+        codexSupportedIds = codexSet
+        geminiSupportedIds = geminiSet
+        cachedResolvedAppPaths = pathMap
     }
 
-    /// Merges setting changes onto the latest on-disk providers list so an older running process
-    /// can never clobber edits made to `config/providers.json` by another AI or editor.
-    private func mutateSettings(_ mutate: (inout ChancellorSettings) -> Void) {
-        var latest = configStore.load()
-        mutate(&latest.settings)
-        persistConfig(latest)
+    /// Safely loads the latest on-disk config, applies `mutate`, writes atomically, and only publishes
+    /// in-memory state if persistence succeeds. Refuses to overwrite a syntactically broken `providers.json`.
+    @discardableResult
+    private func mutateAndPersistConfig(_ mutate: (inout ChancellorConfig) -> Void) -> Bool {
+        var latest: ChancellorConfig
+        switch configStore.loadResult() {
+        case let .loaded(decoded):
+            latest = decoded
+        case .missingFile:
+            latest = config
+        case .failed:
+            setStatusHint(L10n.t(
+                "providers.json 格式有误，已取消写入以防覆盖原配置",
+                "providers.json is invalid; save skipped to protect your file"
+            ))
+            return false
+        }
+
+        mutate(&latest)
+        do {
+            try configStore.save(latest)
+            config = latest
+            lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
+            rebuildProviderMetadataCache()
+            pruneWebViewsAndCancelStaleRequests()
+            return true
+        } catch {
+            setStatusHint(L10n.t(
+                "保存 providers.json 失败：\(error.localizedDescription)",
+                "Failed to save providers.json: \(error.localizedDescription)"
+            ))
+            return false
+        }
+    }
+
+    private func pruneWebViewsAndCancelStaleRequests() {
+        let activeWeb = enabledProviders.filter { $0.kind == .web }
+        _webWindowController?.pruneWebViews(keeping: activeWeb)
+
+        let enabledIds = Set(enabledProviders.map(\.id))
+        if let activeId = activeProviderId, !enabledIds.contains(activeId) {
+            activeProviderId = nil
+        }
+        if let req = codexQuotaRequest, !enabledIds.contains(req.providerID) {
+            req.task.cancel()
+            codexQuotaRequest = nil
+        }
+        if let req = geminiQuotaRequest, !enabledIds.contains(req.providerID) {
+            req.task.cancel()
+            geminiQuotaRequest = nil
+        }
     }
 
     func reloadConfig(showHint: Bool = true) {
-        config = configStore.load()
-        lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
-        refreshEnvironmentState()
-        notifyCommandHotkeyPolicy()
-        onGlassStyleChanged?(config.settings.glassStyle)
-        if showHint {
-            statusHint = L10n.t("配置已重新加载", "Configuration reloaded")
-            clearHintSoon()
+        switch configStore.loadResult() {
+        case let .loaded(decoded):
+            config = decoded
+            lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
+            rebuildProviderMetadataCache()
+            pruneWebViewsAndCancelStaleRequests()
+            refreshEnvironmentState()
+            updateManagedFrontmostState(app: NSWorkspace.shared.frontmostApplication)
+            notifyCommandHotkeyPolicy()
+            onGlassStyleChanged?(config.settings.glassStyle)
+            syncTimersForCurrentState()
+            if showHint {
+                setStatusHint(L10n.t("配置已重新加载", "Configuration reloaded"))
+            }
+        case .missingFile:
+            if showHint {
+                setStatusHint(L10n.t("未找到 providers.json，保留当前内存配置", "providers.json not found; keeping active configuration"))
+            }
+        case .failed:
+            lastLoadedConfigModDate = Self.fileModDate(at: configStore.configURL)
+            setStatusHint(L10n.t(
+                "providers.json 解析失败，已保留上次有效配置",
+                "Failed to parse providers.json; keeping last valid configuration"
+            ))
         }
     }
 
     func updateLayoutMode(_ mode: LayoutMode) {
-        mutateSettings { $0.layoutMode = mode }
+        guard mutateAndPersistConfig({ $0.settings.layoutMode = mode }) else { return }
         refreshEnvironmentState()
         if isTabBarVisible {
             alignActiveWindowToWorkspace()
@@ -161,39 +376,65 @@ final class WindowOrchestrator: ObservableObject {
     }
 
     func updateGlassStyle(_ style: GlassStyle) {
-        mutateSettings { $0.glassStyle = style }
+        guard mutateAndPersistConfig({ $0.settings.glassStyle = style }) else { return }
         onGlassStyleChanged?(style)
     }
 
     func toggleLaunchAtLogin() {
-        let target = !LoginItemManager.isEnabled
-        do {
-            try LoginItemManager.setEnabled(target)
-            statusHint = target
-                ? L10n.t("已开启开机自启动", "Launch at Login enabled")
-                : L10n.t("已关闭开机自启动", "Launch at Login disabled")
-        } catch {
-            statusHint = L10n.t(
-                "无法更改开机自启动，请将应用移至「应用程序」后重试",
-                "Could not update Launch at Login; move the app to /Applications and retry"
-            )
+        switch LoginItemManager.status {
+        case .requiresApproval:
+            LoginItemManager.openLoginItemsSettings()
+            setStatusHint(L10n.t(
+                "请在系统设置「登录项」中批准启用",
+                "Approve Imperial AI Chancellor in System Settings → Login Items"
+            ))
+            return
+        case .enabled:
+            do {
+                try LoginItemManager.setEnabled(false)
+                setStatusHint(L10n.t("已关闭开机自启动", "Launch at Login disabled"))
+            } catch {
+                setStatusHint(L10n.t(
+                    "无法关闭开机自启动：\(error.localizedDescription)",
+                    "Could not disable Launch at Login: \(error.localizedDescription)"
+                ))
+            }
+        default:
+            do {
+                try LoginItemManager.setEnabled(true)
+                if LoginItemManager.requiresApproval {
+                    LoginItemManager.openLoginItemsSettings()
+                    setStatusHint(L10n.t(
+                        "已注册登录项，请在系统设置中批准启用",
+                        "Registered — approve in System Settings → Login Items"
+                    ))
+                } else {
+                    setStatusHint(L10n.t("已开启开机自启动", "Launch at Login enabled"))
+                }
+            } catch {
+                setStatusHint(L10n.t(
+                    "无法更改开机自启动（\(error.localizedDescription)）",
+                    "Could not enable Launch at Login (\(error.localizedDescription))"
+                ))
+            }
         }
-        clearHintSoon()
     }
 
     func toggleAutoAlign() {
-        mutateSettings { $0.autoAlignWindows.toggle() }
+        _ = mutateAndPersistConfig { $0.settings.autoAlignWindows.toggle() }
     }
 
     func toggleAutoHide() {
-        mutateSettings { $0.autoHideWhenUnrelatedAppActive.toggle() }
+        guard mutateAndPersistConfig({ $0.settings.autoHideWhenUnrelatedAppActive.toggle() }) else { return }
         if !config.settings.autoHideWhenUnrelatedAppActive {
+            isManuallyHidden = false
+            manuallyHiddenBundleId = nil
             showTabBar(force: true)
         }
     }
 
     func toggleGlobalCommandShortcuts() {
-        mutateSettings { $0.globalCommandShortcuts.toggle() }
+        guard mutateAndPersistConfig({ $0.settings.globalCommandShortcuts.toggle() }) else { return }
         notifyCommandHotkeyPolicy()
     }
 
@@ -204,44 +445,64 @@ final class WindowOrchestrator: ObservableObject {
     func togglePinVisible() {
         isPinnedVisible.toggle()
         if isPinnedVisible {
+            isManuallyHidden = false
+            manuallyHiddenBundleId = nil
             showTabBar(force: true)
         }
+        notifyCommandHotkeyPolicy()
     }
 
     func presentAddProvider() {
-        addProviderPresenter.present { [weak self] newProvider in
+        let existingIds = Set(config.providers.map(\.id))
+        addProviderPresenter.present(existingIds: existingIds) { [weak self] newProvider in
             guard let self else { return }
-            var latest = self.configStore.load()
-            latest.providers.append(newProvider)
-            self.persistConfig(latest)
+            var addedProvider = newProvider
+            let saved = self.mutateAndPersistConfig { latest in
+                let latestIds = Set(latest.providers.map(\.id))
+                if latestIds.contains(addedProvider.id) {
+                    addedProvider.id = AddProviderValidation.uniqueProviderId(
+                        for: addedProvider.name,
+                        existingIds: latestIds
+                    )
+                }
+                latest.providers.append(addedProvider)
+            }
+            guard saved else { return }
             self.refreshRunningApps()
-            self.switchTo(provider: newProvider)
+            self.switchTo(provider: addedProvider)
         }
     }
 
     func removeProvider(id: String) {
-        var latest = configStore.load()
-        latest.providers.removeAll { $0.id == id }
-        persistConfig(latest)
+        let removedWasWeb = config.providers.first(where: { $0.id == id })?.kind == .web
+        guard mutateAndPersistConfig({ latest in
+            latest.providers.removeAll { $0.id == id }
+        }) else { return }
+        if removedWasWeb {
+            _webWindowController?.removeWebView(for: id)
+        }
         if activeProviderId == id {
             activeProviderId = nil
         }
+        syncVisibilityForCurrentSpace()
     }
 
     func rescanInstalledProviders() {
-        var latest = configStore.load()
-        let newlyFound = ProviderDiscovery.newlyDiscoveredProviders(notIn: latest.providers)
-        guard !newlyFound.isEmpty else {
-            statusHint = L10n.t("已扫描，未发现新的 AI 应用", "Scan complete — no new AI apps found")
-            clearHintSoon()
+        var addedNames: [String] = []
+        let saved = mutateAndPersistConfig { latest in
+            let newlyFound = ProviderDiscovery.newlyDiscoveredProviders(notIn: latest.providers)
+            guard !newlyFound.isEmpty else { return }
+            latest.providers.append(contentsOf: newlyFound)
+            addedNames = newlyFound.map(\.name)
+        }
+        guard saved else { return }
+        guard !addedNames.isEmpty else {
+            setStatusHint(L10n.t("已扫描，未发现新的 AI 应用", "Scan complete — no new AI apps found"))
             return
         }
-        latest.providers.append(contentsOf: newlyFound)
-        persistConfig(latest)
         refreshRunningApps()
-        let names = newlyFound.map(\.name).joined(separator: L10n.t("、", ", "))
-        statusHint = L10n.t("已自动发现：\(names)", "Discovered: \(names)")
-        clearHintSoon()
+        let names = addedNames.joined(separator: L10n.t("、", ", "))
+        setStatusHint(L10n.t("已自动发现：\(names)", "Discovered: \(names)"))
     }
 
     func openConfigInFinder() {
@@ -255,8 +516,7 @@ final class WindowOrchestrator: ObservableObject {
             }
             NSWorkspace.shared.activateFileViewerSelecting([usageStore.usageURL])
         } catch {
-            statusHint = L10n.t("无法创建用量配置文件", "Unable to create usage.json")
-            clearHintSoon()
+            setStatusHint(L10n.t("无法创建用量配置文件", "Unable to create usage.json"))
         }
     }
 
@@ -275,7 +535,7 @@ final class WindowOrchestrator: ObservableObject {
         if quota != previous {
             latest.quotas[providerId] = quota
             try usageStore.save(latest)
-            lastLoadedUsageModDate = nil
+            lastLoadedUsageModDate = usageStore.modDate()
         }
         if usageConfig != latest {
             usageConfig = latest
@@ -286,7 +546,7 @@ final class WindowOrchestrator: ObservableObject {
 
     func presentQuotaEditor(for provider: AIProvider) {
         var current = quota(for: provider.id)
-        if CodexQuotaReader.supports(provider), current.usageURL == nil {
+        if supportsCodexQuota(for: provider.id), current.usageURL == nil {
             current.usageURL = CodexQuotaReader.usagePage
         }
         quotaEditorPresenter.present(
@@ -296,8 +556,8 @@ final class WindowOrchestrator: ObservableObject {
                 guard let self else {
                     return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
                 }
-                if CodexQuotaReader.supports(provider) { return await self.refreshCodexQuota(for: provider) }
-                if GeminiQuotaReader.supports(provider) { return await self.refreshGeminiQuota(for: provider) }
+                if self.supportsCodexQuota(for: provider.id) { return await self.refreshCodexQuota(for: provider) }
+                if self.supportsGeminiQuota(for: provider.id) { return await self.refreshGeminiQuota(for: provider) }
                 return self.scanVisibleQuotaNow(for: provider)
             },
             onSave: { [weak self] percent, resetAt in
@@ -305,13 +565,9 @@ final class WindowOrchestrator: ObservableObject {
                 do {
                     try self.mutateQuota(for: provider.id) { quota in
                         guard quota.remainingPercent != percent || quota.resetAt != resetAt else { return }
-                        quota.remainingPercent = percent
-                        quota.resetAt = resetAt
-                        quota.source = "manual"
-                        quota.updatedAt = Date()
+                        quota.applyManualShortWindowEdit(remainingPercent: percent, resetAt: resetAt)
                     }
-                    self.statusHint = L10n.t("\(provider.name) 用量已更新", "\(provider.name) quota updated")
-                    self.clearHintSoon()
+                    self.setStatusHint(L10n.t("\(provider.name) 用量已更新", "\(provider.name) quota updated"))
                     return true
                 } catch {
                     return false
@@ -345,6 +601,10 @@ final class WindowOrchestrator: ObservableObject {
         guard let appURL, let executable = CodexQuotaReader.executable(in: appURL) else {
             return (nil, L10n.t("未找到 Codex CLI，请检查 ChatGPT 桌面应用的安装。", "Codex CLI not found. Check your ChatGPT desktop installation."))
         }
+
+        // Capture exact on-disk quota baseline before spawning so same-second manual/external edits are never overwritten.
+        let baselineQuota = (try? usageStore.load().quotas[provider.id]) ?? usageConfig.quotas[provider.id]
+
         let task = Task { @MainActor [weak self] () -> (ProviderQuota?, String) in
             guard let self else {
                 return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
@@ -353,22 +613,26 @@ final class WindowOrchestrator: ObservableObject {
             let fetched: ProviderQuota
             do {
                 fetched = try await Task.detached(priority: .utility) {
-                    try CodexQuotaReader.read(executable: executable)
+                    try CodexQuotaReader.read(executable: executable, appURL: appURL)
                 }.value
             } catch {
                 return (nil, error.localizedDescription)
             }
 
+            guard !Task.isCancelled else {
+                return (nil, CodexQuotaReader.ReadError.cancelled.localizedDescription)
+            }
             guard self.enabledProviders.contains(provider) else {
                 return (nil, L10n.t("ChatGPT 标签已变更，请重试。", "ChatGPT tab changed. Please try again."))
             }
             do {
+                var didMerge = false
                 let saved = try self.mutateQuota(for: provider.id) { quota in
-                    // Preserve a newer edit made while this request was in flight.
-                    guard (quota.updatedAt ?? .distantPast) <= startedAt else { return }
+                    guard Self.shouldMergeFetchedQuota(currentOnDisk: quota, baseline: baselineQuota) else { return }
                     quota = fetched
+                    didMerge = true
                 }
-                guard saved == fetched else {
+                guard didMerge else {
                     return (nil, L10n.t("用量已在读取期间更新，请再试一次。", "Quota was updated while syncing. Please try again."))
                 }
                 let now = Date()
@@ -391,7 +655,7 @@ final class WindowOrchestrator: ObservableObject {
 
     private func refreshCodexQuotaIfVisible() async {
         guard isTabBarVisible, Date() >= nextCodexQuotaRefreshAt,
-              let provider = enabledProviders.first(where: CodexQuotaReader.supports) else { return }
+              let provider = enabledProviders.first(where: { supportsCodexQuota(for: $0.id) }) else { return }
         _ = await refreshCodexQuota(for: provider)
     }
 
@@ -410,6 +674,8 @@ final class WindowOrchestrator: ObservableObject {
             return (nil, L10n.t("未找到 Antigravity CLI（agy），请检查 Gemini.app 安装。", "Antigravity CLI (agy) not found. Check your Gemini.app installation."))
         }
 
+        let baselineQuota = (try? usageStore.load().quotas[provider.id]) ?? usageConfig.quotas[provider.id]
+
         let task = Task { @MainActor [weak self] () -> (ProviderQuota?, String) in
             guard let self else {
                 return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
@@ -419,25 +685,32 @@ final class WindowOrchestrator: ObservableObject {
             let fetched: ProviderQuota
             do {
                 fetched = try await Task.detached(priority: .utility) {
-                    try GeminiQuotaReader.read(executable: executable)
+                    try GeminiQuotaReader.read(executable: executable, appURL: appURL)
                 }.value
             } catch {
-                // If not signed in, back off passive background polling to avoid repeating failed launches every minute.
+                // Back off passive polling when CLI is unsigned-in or untrusted so we don't retry every 3 min.
                 if case GeminiQuotaReader.ReadError.notSignedIn = error {
                     self.nextGeminiQuotaRefreshAt = Date().addingTimeInterval(600)
+                } else if case GeminiQuotaReader.ReadError.untrustedBundle = error {
+                    self.nextGeminiQuotaRefreshAt = Date().addingTimeInterval(1800)
                 }
                 return (nil, error.localizedDescription)
             }
 
+            guard !Task.isCancelled else {
+                return (nil, GeminiQuotaReader.ReadError.cancelled.localizedDescription)
+            }
             guard self.enabledProviders.contains(provider) else {
                 return (nil, L10n.t("Gemini 标签已变更，请重试。", "Gemini tab changed. Please try again."))
             }
             do {
+                var didMerge = false
                 let saved = try self.mutateQuota(for: provider.id) { quota in
-                    guard (quota.updatedAt ?? .distantPast) <= startedAt else { return }
+                    guard Self.shouldMergeFetchedQuota(currentOnDisk: quota, baseline: baselineQuota) else { return }
                     quota = fetched
+                    didMerge = true
                 }
-                guard saved == fetched else {
+                guard didMerge else {
                     return (nil, L10n.t("用量已在读取期间更新，请再试一次。", "Quota was updated while syncing. Please try again."))
                 }
                 let now = Date()
@@ -460,7 +733,7 @@ final class WindowOrchestrator: ObservableObject {
 
     private func refreshGeminiQuotaIfVisible() async {
         guard isTabBarVisible, Date() >= nextGeminiQuotaRefreshAt,
-              let provider = enabledProviders.first(where: GeminiQuotaReader.supports) else { return }
+              let provider = enabledProviders.first(where: { supportsGeminiQuota(for: $0.id) }) else { return }
         _ = await refreshGeminiQuota(for: provider)
     }
 
@@ -521,6 +794,7 @@ final class WindowOrchestrator: ObservableObject {
             quota.label = "5h"
             quota.weeklyLabel = L10n.t("周", "Wk")
             quota.source = "ax_live"
+            quota.weeklySource = "ax_live"
             if quota != previous { quota.updatedAt = Date() }
         }
     }
@@ -541,8 +815,7 @@ final class WindowOrchestrator: ObservableObject {
     }
 
     private func pollActiveUIQuotaIfVisible() {
-        // Passive UI scanning is now only needed for Claude (ChatGPT uses Codex CLI, Gemini uses Antigravity CLI).
-        // Only runs when Claude.app is frontmost AND user recently moved/clicked the pointer.
+        // Passive UI scanning is only used when Claude.app is frontmost and user recently interacted.
         guard isAccessibilityTrusted, isTabBarVisible, !isDraggingTabBar, !isSwitchingTab else { return }
         guard let frontmost = NSWorkspace.shared.frontmostApplication,
               let matched = matchedNativeProvider(for: frontmost),
@@ -550,20 +823,26 @@ final class WindowOrchestrator: ObservableObject {
             return
         }
         guard recentPointerActivity(within: 3.5) else { return }
-        if let lastSync = lastPassiveQuotaSyncAt[matched.id], Date().timeIntervalSince(lastSync) < 45 {
+        let now = Date()
+        if let lastSync = lastPassiveQuotaSyncAt[matched.id], now.timeIntervalSince(lastSync) < 45 {
             return
         }
-        guard hasOnScreenWindow(forPID: frontmost.processIdentifier) else { return }
+        // Back off 12s after a miss so normal Claude chatting doesn't walk the AX tree every 2 seconds.
+        if now.timeIntervalSince(lastClaudeScanMissAt) < 12 {
+            return
+        }
+        let snapshot = snapshotOnScreenWindows()
+        guard hasOnScreenWindow(forPID: frontmost.processIdentifier, in: snapshot) else { return }
 
         guard let match = QuotaInspector.inspectVisibleQuota(for: frontmost.processIdentifier, providerId: matched.id) else {
+            lastClaudeScanMissAt = now
             return
         }
 
-        lastPassiveQuotaSyncAt[matched.id] = Date()
+        lastPassiveQuotaSyncAt[matched.id] = now
         let previous = quota(for: matched.id)
         if let saved = try? mergeUIQuota(match, into: matched.id, resetTolerance: 90), saved != previous {
-            statusHint = L10n.t("\(matched.name) 用量已同步", "\(matched.name) quota synced")
-            clearHintSoon()
+            setStatusHint(L10n.t("\(matched.name) 用量已同步", "\(matched.name) quota synced"))
         }
     }
 
@@ -578,9 +857,12 @@ final class WindowOrchestrator: ObservableObject {
     func switchTo(provider: AIProvider) {
         switchTask?.cancel()
         tabSwitchRequestID = UUID()
+        isManuallyHidden = false
+        manuallyHiddenBundleId = nil
         refreshEnvironmentState()
 
         activeProviderId = provider.id
+        isManagedContextFrontmost = true
         isSwitchingTab = true
         showTabBar(force: true)
 
@@ -595,34 +877,36 @@ final class WindowOrchestrator: ObservableObject {
     private func switchToNativeProvider(_ provider: AIProvider) {
         _webWindowController?.hide()
 
-        let useSafeMode = effectiveStageManagerSafeMode
         let targetContentRect = currentContentRect()
 
         // Find running app or launch it
         if let running = runningApp(for: provider) {
+            let liveStageState = StageManagerDetector.currentState()
+            if stageManagerState != liveStageState { stageManagerState = liveStageState }
+            let useSafeMode = effectiveStageManagerSafeMode
             activateAndAlign(
                 app: running,
                 provider: provider,
                 targetContentRect: targetContentRect,
-                useSafeMode: useSafeMode,
                 initialDelayMs: useSafeMode ? 220 : 40
             )
         } else if let appURL = provider.resolvedAppURL {
-            statusHint = L10n.t("正在启动 \(provider.name)…", "Launching \(provider.name)…")
+            setStatusHint(L10n.t("正在启动 \(provider.name)…", "Launching \(provider.name)…"), autoClear: false)
             let requestID = tabSwitchRequestID
             let openConfig = NSWorkspace.OpenConfiguration()
             openConfig.activates = false
             NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig) { [weak self] app, error in
                 Task { @MainActor in
                     guard let self, self.tabSwitchRequestID == requestID,
-                          self.activeProviderId == provider.id else { return }
+                          self.activeProviderId == provider.id,
+                          self.enabledProviders.contains(provider) else { return }
                     if let error {
-                        self.statusHint = L10n.t(
+                        self.setStatusHint(L10n.t(
                             "启动 \(provider.name) 失败: \(error.localizedDescription)",
                             "Failed to launch \(provider.name): \(error.localizedDescription)"
-                        )
+                        ))
                         self.isSwitchingTab = false
-                        self.clearHintSoon()
+                        self.syncVisibilityForCurrentSpace()
                         return
                     }
                     self.refreshRunningApps()
@@ -630,22 +914,22 @@ final class WindowOrchestrator: ObservableObject {
                         self.activateAndAlign(
                             app: app,
                             provider: provider,
-                            targetContentRect: targetContentRect,
-                            useSafeMode: useSafeMode,
+                            targetContentRect: self.currentContentRect(),
                             initialDelayMs: 650
                         )
                     } else {
                         self.isSwitchingTab = false
+                        self.syncVisibilityForCurrentSpace()
                     }
                 }
             }
         } else {
-            statusHint = L10n.t(
+            setStatusHint(L10n.t(
                 "未找到 \(provider.name) 应用，请检查 providers.json",
                 "\(provider.name) app not found. Check providers.json."
-            )
+            ))
             isSwitchingTab = false
-            clearHintSoon()
+            syncVisibilityForCurrentSpace()
         }
     }
 
@@ -653,48 +937,90 @@ final class WindowOrchestrator: ObservableObject {
         app: NSRunningApplication,
         provider: AIProvider,
         targetContentRect: NSRect,
-        useSafeMode: Bool,
         initialDelayMs: UInt64
     ) {
         app.unhide()
         app.activate()
 
-        // In Classic mode (Stage Manager OFF), hide other managed native apps for a true single-app tab feel.
-        // In Stage Manager Safe Mode, let macOS Stage Manager handle switching without calling hide().
-        if !useSafeMode {
-            hideOtherManagedNativeApps(exceptBundleId: app.bundleIdentifier)
+        // Re-read Stage Manager state right before deciding whether to hide other apps
+        // (guards against Stage Manager toggling during a cold app launch).
+        let freshStageState = StageManagerDetector.currentState()
+        if stageManagerState != freshStageState { stageManagerState = freshStageState }
+        if !effectiveStageManagerSafeMode {
+            hideOtherManagedNativeApps(exceptPID: app.processIdentifier)
         }
 
+        let targetPID = app.processIdentifier
         switchTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.isSwitchingTab = false
+                }
+            }
+
             try? await Task.sleep(nanoseconds: initialDelayMs * 1_000_000)
             guard !Task.isCancelled else { return }
+
+            // Re-verify target provider is still enabled and user didn't switch away to Finder/another Space.
+            guard self.enabledProviders.contains(provider),
+                  self.activeProviderId == provider.id,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+                self.isSwitchingTab = false
+                self.syncVisibilityForCurrentSpace()
+                return
+            }
+
+            let freshTargetRect = self.currentContentRect()
 
             if self.isAccessibilityTrusted && self.config.settings.autoAlignWindows {
                 // Retry briefly if the app just launched and is still creating its main window
                 for attempt in 0..<10 {
                     guard !Task.isCancelled else { return }
-                    if let axWindow = AccessibilityHelper.primaryWindow(for: app.processIdentifier) {
-                        let safeRect = self.clampedContentRect(targetContentRect)
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                          self.enabledProviders.contains(provider) else {
+                        self.isSwitchingTab = false
+                        self.syncVisibilityForCurrentSpace()
+                        return
+                    }
+
+                    let snapshot = self.snapshotOnScreenWindows()
+                    let frames = self.onScreenFrames(forPID: targetPID, in: snapshot)
+                    if let axWindow = AccessibilityHelper.matchingWindow(for: targetPID, onScreenFrames: frames)
+                        ?? (attempt >= 4 ? AccessibilityHelper.primaryWindow(for: targetPID) : nil) {
+                        if AccessibilityHelper.isFullScreen(axWindow) {
+                            self.hideTabBar(manual: false)
+                            break
+                        }
+                        let safeRect = self.clampedContentRect(freshTargetRect)
                         AccessibilityHelper.setFrame(safeRect, of: axWindow)
                         AccessibilityHelper.raise(axWindow)
                         if let actualFrame = AccessibilityHelper.getFrame(of: axWindow) {
                             let finalFrame = self.ensureNoTopOverlap(axWindow: axWindow, currentFrame: actualFrame, force: true)
-                            self.dockTabBarAbove(contentRect: finalFrame)
+                            self.dockOrHideForFrame(finalFrame, axWindow: axWindow)
                         } else {
                             self.positionTabBarAtWorkspaceTop()
                         }
                         // Verification pass: some Electron/SwiftUI apps restore their previous frame ~150ms after activate()
                         try? await Task.sleep(nanoseconds: 220_000_000)
                         if !Task.isCancelled,
-                           let freshWin = AccessibilityHelper.primaryWindow(for: app.processIdentifier),
-                           let freshFrame = AccessibilityHelper.getFrame(of: freshWin) {
-                            if abs(freshFrame.minY - safeRect.minY) > 12 || abs(freshFrame.height - safeRect.height) > 12 {
-                                AccessibilityHelper.setFrame(safeRect, of: freshWin)
+                           NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                           self.enabledProviders.contains(provider) {
+                            let verifySnapshot = self.snapshotOnScreenWindows()
+                            let verifyFrames = self.onScreenFrames(forPID: targetPID, in: verifySnapshot)
+                            if let freshWin = AccessibilityHelper.matchingWindow(for: targetPID, onScreenFrames: verifyFrames),
+                               let freshFrame = AccessibilityHelper.getFrame(of: freshWin) {
+                                if AccessibilityHelper.isFullScreen(freshWin) {
+                                    self.hideTabBar(manual: false)
+                                    break
+                                }
+                                if abs(freshFrame.minY - safeRect.minY) > 12 || abs(freshFrame.height - safeRect.height) > 12 {
+                                    AccessibilityHelper.setFrame(safeRect, of: freshWin)
+                                }
+                                let verifiedRaw = AccessibilityHelper.getFrame(of: freshWin) ?? safeRect
+                                let verified = self.ensureNoTopOverlap(axWindow: freshWin, currentFrame: verifiedRaw, force: true)
+                                self.dockOrHideForFrame(verified, axWindow: freshWin)
                             }
-                            let verifiedRaw = AccessibilityHelper.getFrame(of: freshWin) ?? safeRect
-                            let verified = self.ensureNoTopOverlap(axWindow: freshWin, currentFrame: verifiedRaw, force: true)
-                            self.dockTabBarAbove(contentRect: verified)
                         }
                         break
                     }
@@ -702,11 +1028,20 @@ final class WindowOrchestrator: ObservableObject {
                         try? await Task.sleep(nanoseconds: 180_000_000)
                     }
                 }
-            } else if self.isAccessibilityTrusted,
-                      let axWindow = AccessibilityHelper.primaryWindow(for: app.processIdentifier),
-                      let actualFrame = AccessibilityHelper.getFrame(of: axWindow) {
-                let finalFrame = self.ensureNoTopOverlap(axWindow: axWindow, currentFrame: actualFrame, force: true)
-                self.dockTabBarAbove(contentRect: finalFrame)
+            } else if self.isAccessibilityTrusted {
+                let snapshot = self.snapshotOnScreenWindows()
+                let frames = self.onScreenFrames(forPID: targetPID, in: snapshot)
+                if let axWindow = AccessibilityHelper.matchingWindow(for: targetPID, onScreenFrames: frames),
+                   let actualFrame = AccessibilityHelper.getFrame(of: axWindow) {
+                    if AccessibilityHelper.isFullScreen(axWindow) {
+                        self.hideTabBar(manual: false)
+                    } else {
+                        let finalFrame = self.ensureNoTopOverlap(axWindow: axWindow, currentFrame: actualFrame, force: true)
+                        self.dockOrHideForFrame(finalFrame, axWindow: axWindow)
+                    }
+                } else {
+                    self.positionTabBarAtWorkspaceTop()
+                }
             } else {
                 self.positionTabBarAtWorkspaceTop()
             }
@@ -714,18 +1049,21 @@ final class WindowOrchestrator: ObservableObject {
             guard !Task.isCancelled else { return }
             self.statusHint = nil
             self.isSwitchingTab = false
-            self.showTabBar(force: true)
+            self.syncVisibilityForCurrentSpace()
         }
     }
 
     private func switchToWebProvider(_ provider: AIProvider) {
+        let freshStageState = StageManagerDetector.currentState()
+        if stageManagerState != freshStageState { stageManagerState = freshStageState }
         if !effectiveStageManagerSafeMode {
-            hideOtherManagedNativeApps(exceptBundleId: nil)
+            hideOtherManagedNativeApps(exceptPID: nil)
         }
 
         let contentRect = currentContentRect()
         ensureWebWindowController().show(provider: provider, frame: contentRect)
         dockTabBarAbove(contentRect: contentRect)
+        isManagedContextFrontmost = true
         isSwitchingTab = false
         showTabBar(force: true)
     }
@@ -738,8 +1076,7 @@ final class WindowOrchestrator: ObservableObject {
                 NSWorkspace.shared.openApplication(at: url, configuration: openConfig)
             }
         }
-        statusHint = L10n.t("已在后台唤醒全部原生 AI", "Launched all native AI apps in background")
-        clearHintSoon()
+        setStatusHint(L10n.t("已在后台唤醒全部原生 AI", "Launched all native AI apps in background"))
     }
 
     // MARK: - Dragging & Alignment
@@ -752,9 +1089,13 @@ final class WindowOrchestrator: ObservableObject {
         if let active = activeProvider {
             switch active.kind {
             case .nativeApp:
+                let snapshot = snapshotOnScreenWindows()
                 if isAccessibilityTrusted,
                    let app = runningApp(for: active),
-                   let axWin = AccessibilityHelper.primaryWindow(for: app.processIdentifier),
+                   let axWin = AccessibilityHelper.matchingWindow(
+                       for: app.processIdentifier,
+                       onScreenFrames: onScreenFrames(forPID: app.processIdentifier, in: snapshot)
+                   ),
                    let frame = AccessibilityHelper.getFrame(of: axWin) {
                     dragActiveAXWindow = axWin
                     dragStartActiveWindowFrame = frame
@@ -772,15 +1113,22 @@ final class WindowOrchestrator: ObservableObject {
     func updateTabBarDrag(deltaX: CGFloat, deltaY: CGFloat) {
         guard let panel = tabBarPanel else { return }
         hasCustomDraggedWorkspace = true
-        let screen = screenFor(rect: panel.frame)
+
+        // Choose target display from the candidate position BEFORE clamping Y so vertical multi-monitor drags work.
+        let candidateOrigin = NSPoint(
+            x: dragStartTabBarOrigin.x + deltaX,
+            y: dragStartTabBarOrigin.y + deltaY
+        )
+        let candidateRect = NSRect(origin: candidateOrigin, size: panel.frame.size)
+        let screen = screenFor(rect: candidateRect)
         let visible = screen.visibleFrame
         let maxBarY = visible.maxY - tabBarHeight - 2
 
-        let clampedBarY = min(maxBarY, max(visible.minY + 120, dragStartTabBarOrigin.y + deltaY))
+        let clampedBarY = min(maxBarY, max(visible.minY + 120, candidateOrigin.y))
         let effectiveDeltaY = clampedBarY - dragStartTabBarOrigin.y
 
         let newBarOrigin = NSPoint(
-            x: dragStartTabBarOrigin.x + deltaX,
+            x: candidateOrigin.x,
             y: clampedBarY
         )
         panel.setFrameOrigin(newBarOrigin)
@@ -831,12 +1179,16 @@ final class WindowOrchestrator: ObservableObject {
                 AccessibilityHelper.openAccessibilitySettings()
                 return
             }
+            let snapshot = snapshotOnScreenWindows()
             if let app = runningApp(for: active),
-               let axWin = AccessibilityHelper.primaryWindow(for: app.processIdentifier) {
+               let axWin = AccessibilityHelper.matchingWindow(
+                   for: app.processIdentifier,
+                   onScreenFrames: onScreenFrames(forPID: app.processIdentifier, in: snapshot)
+               ) ?? AccessibilityHelper.primaryWindow(for: app.processIdentifier) {
                 app.activate()
                 AccessibilityHelper.setFrame(contentRect, of: axWin)
                 if let actual = AccessibilityHelper.getFrame(of: axWin) {
-                    dockTabBarAbove(contentRect: actual)
+                    dockOrHideForFrame(actual, axWindow: axWin)
                 } else {
                     positionTabBarAtWorkspaceTop()
                 }
@@ -853,8 +1205,10 @@ final class WindowOrchestrator: ObservableObject {
 
     func toggleTabBarVisibility() {
         if isTabBarVisible {
-            hideTabBar()
+            hideTabBar(manual: true)
         } else {
+            isManuallyHidden = false
+            manuallyHiddenBundleId = nil
             manualSummonGraceUntil = Date().addingTimeInterval(15)
             showTabBar(force: true)
             if activeProviderId == nil, let first = enabledProviders.first {
@@ -865,20 +1219,38 @@ final class WindowOrchestrator: ObservableObject {
 
     func showTabBar(force: Bool = false) {
         guard let panel = tabBarPanel else { return }
-        if !isTabBarVisible || force {
-            if !isTabBarVisible {
+        let wasVisible = isTabBarVisible
+        if !wasVisible || force {
+            if !wasVisible {
                 clockTick = Date()
             }
             panel.orderFrontRegardless()
-            isTabBarVisible = true
+            if !isTabBarVisible {
+                isTabBarVisible = true
+            }
             notifyCommandHotkeyPolicy()
+            syncTimersForCurrentState()
+            if !wasVisible {
+                Task {
+                    async let codex: Void = refreshCodexQuotaIfVisible()
+                    async let gemini: Void = refreshGeminiQuotaIfVisible()
+                    _ = await (codex, gemini)
+                }
+            }
         }
     }
 
-    func hideTabBar() {
+    func hideTabBar(manual: Bool = false) {
+        if manual {
+            isManuallyHidden = true
+            manuallyHiddenBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        }
         tabBarPanel?.orderOut(nil)
-        isTabBarVisible = false
+        if isTabBarVisible {
+            isTabBarVisible = false
+        }
         notifyCommandHotkeyPolicy()
+        syncTimersForCurrentState()
     }
 
     // MARK: - Geometry Helpers
@@ -894,9 +1266,11 @@ final class WindowOrchestrator: ObservableObject {
     private func computeDefaultWorkspaceFrame(on screen: NSScreen? = nil) -> NSRect {
         let targetScreen = screen ?? activeScreen()
         let visible = targetScreen.visibleFrame
-        let leftSafeMargin: CGFloat = (effectiveStageManagerSafeMode && !stageManagerState.isStripAutoHidden)
-            ? CGFloat(config.settings.stageManagerLeftMargin)
-            : 6
+        let reserveStrip = StageManagerDetector.shouldReserveLeftStrip(
+            layoutMode: config.settings.layoutMode,
+            state: stageManagerState
+        )
+        let leftSafeMargin: CGFloat = reserveStrip ? CGFloat(config.settings.stageManagerLeftMargin) : 6
         let rightMargin: CGFloat = 6
         let topPadding: CGFloat = 2
         let bottomMargin: CGFloat = 4
@@ -934,10 +1308,8 @@ final class WindowOrchestrator: ObservableObject {
             let excess = adjusted.maxY - maxTop
             let minHeight: CGFloat = 360
             if adjusted.height - excess >= minHeight {
-                // Keep bottom edge anchored and trim top cleanly below tab bar (ideal for maximized windows).
                 adjusted.size.height = round(adjusted.height - excess)
             } else {
-                // Window is compact; shift it downward so its top clears the tab bar.
                 adjusted.size.height = min(adjusted.height, max(minHeight, maxTop - visible.minY))
                 adjusted.origin.y = round(max(visible.minY, maxTop - adjusted.size.height))
             }
@@ -965,10 +1337,23 @@ final class WindowOrchestrator: ObservableObject {
         return AccessibilityHelper.getFrame(of: axWindow) ?? safeRect
     }
 
+    /// Docks the tab bar cleanly above `frame`, or hides the bar if the window is native fullscreen
+    /// or refused AX clamping and would otherwise have its titlebar covered.
+    private func dockOrHideForFrame(_ frame: NSRect, axWindow: AXUIElement) {
+        if AccessibilityHelper.isFullScreen(axWindow) {
+            hideTabBar(manual: false)
+            return
+        }
+        let screen = screenFor(rect: frame)
+        let maxTop = maxAllowedContentTop(on: screen)
+        if !isPinnedVisible && frame.maxY > maxTop + 8 {
+            hideTabBar(manual: false)
+            return
+        }
+        dockTabBarAbove(contentRect: frame)
+    }
+
     private func currentContentRect() -> NSRect {
-        // Unless the user manually dragged the workspace to a custom position,
-        // always compute fresh full-canvas bounds from the Dock (`visible.minY + 4`)
-        // up to right below the top tab bar so no single smaller app can shrink other AI windows.
         if !hasCustomDraggedWorkspace {
             workspaceFrame = computeDefaultWorkspaceFrame()
         }
@@ -993,8 +1378,7 @@ final class WindowOrchestrator: ObservableObject {
         dockTabBarAbove(contentRect: content)
     }
 
-    private func dockTabBarAbove(contentRect: NSRect) {
-        guard let panel = tabBarPanel else { return }
+    private func desiredTabBarRect(above contentRect: NSRect) -> NSRect {
         let screen = screenFor(rect: contentRect)
         let visible = screen.visibleFrame
 
@@ -1002,7 +1386,6 @@ final class WindowOrchestrator: ObservableObject {
         var barX = contentRect.origin.x
         var barY = contentRect.maxY + gapBetweenBarAndWindow
 
-        // Clamp within screen visible bounds
         if barY + tabBarHeight > visible.maxY - 2 {
             barY = visible.maxY - tabBarHeight - 2
         }
@@ -1013,13 +1396,23 @@ final class WindowOrchestrator: ObservableObject {
             barX = max(visible.minX + 6, visible.maxX - barWidth - 6)
         }
 
-        let barRect = NSRect(
+        return NSRect(
             x: round(barX),
             y: round(barY),
             width: round(min(barWidth, visible.width - 12)),
             height: tabBarHeight
         )
-        panel.setFrame(barRect, display: true)
+    }
+
+    private func dockTabBarAbove(contentRect: NSRect) {
+        guard let panel = tabBarPanel else { return }
+        let barRect = desiredTabBarRect(above: contentRect)
+        if abs(panel.frame.origin.x - barRect.origin.x) > 1
+            || abs(panel.frame.origin.y - barRect.origin.y) > 1
+            || abs(panel.frame.width - barRect.width) > 1
+            || abs(panel.frame.height - barRect.height) > 1 {
+            panel.setFrame(barRect, display: true)
+        }
     }
 
     private func updateWorkspaceFrameFrom(tabBarFrame: NSRect, contentFrame: NSRect) {
@@ -1036,7 +1429,7 @@ final class WindowOrchestrator: ObservableObject {
     func isProviderRunning(_ provider: AIProvider) -> Bool {
         switch provider.kind {
         case .nativeApp:
-            if provider.allBundleIds.contains(where: { runningBundleIds.contains($0) }) {
+            if let bid = provider.bundleId, runningBundleIds.contains(bid) {
                 return true
             }
             return runningApp(for: provider) != nil
@@ -1045,27 +1438,40 @@ final class WindowOrchestrator: ObservableObject {
         }
     }
 
+    /// Two-pass running app lookup so two installed variants of the same family (e.g. ChatGPT + Codex)
+    /// never return each other's running process.
     private func runningApp(for provider: AIProvider) -> NSRunningApplication? {
-        for bid in provider.allBundleIds {
-            if let match = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first {
+        guard provider.kind == .nativeApp else { return nil }
+        let running = NSWorkspace.shared.runningApplications
+
+        // Pass 1: exact appPath or primary bundleId
+        if let appPath = provider.appPath {
+            let targetURL = URL(fileURLWithPath: appPath).standardizedFileURL
+            if let match = running.first(where: { $0.bundleURL?.standardizedFileURL == targetURL }) {
                 return match
             }
         }
-        if let appPath = provider.appPath {
-            let targetURL = URL(fileURLWithPath: appPath).standardizedFileURL
-            if let match = NSWorkspace.shared.runningApplications.first(where: {
-                $0.bundleURL?.standardizedFileURL == targetURL
-            }) {
-                return match
+        if let bid = provider.bundleId, !bid.isEmpty,
+           let match = running.first(where: { $0.bundleIdentifier == bid }) {
+            return match
+        }
+
+        // Pass 2: alternateBundleIds only if not owned as a primary bundleId by another enabled provider
+        if let alternates = provider.alternateBundleIds, !alternates.isEmpty {
+            let claimedPrimaries = Set(enabledProviders.filter { $0.id != provider.id }.compactMap(\.bundleId))
+            for alt in alternates where !claimedPrimaries.contains(alt) {
+                if let match = running.first(where: { $0.bundleIdentifier == alt }) {
+                    return match
+                }
             }
         }
         return nil
     }
 
-    private func hideOtherManagedNativeApps(exceptBundleId: String?) {
+    private func hideOtherManagedNativeApps(exceptPID: pid_t?) {
         for provider in enabledProviders where provider.kind == .nativeApp {
             guard let app = runningApp(for: provider) else { continue }
-            if let exceptBundleId, app.bundleIdentifier == exceptBundleId {
+            if let exceptPID, app.processIdentifier == exceptPID {
                 continue
             }
             app.hide()
@@ -1073,105 +1479,183 @@ final class WindowOrchestrator: ObservableObject {
     }
 
     func refreshEnvironmentState() {
-        isAccessibilityTrusted = AccessibilityHelper.isTrusted(prompt: false)
-        stageManagerState = StageManagerDetector.currentState()
+        let trusted = AccessibilityHelper.isTrusted(prompt: false)
+        if isAccessibilityTrusted != trusted {
+            isAccessibilityTrusted = trusted
+        }
+        let smState = StageManagerDetector.currentState()
+        if stageManagerState != smState {
+            stageManagerState = smState
+        }
         refreshRunningApps()
     }
 
     private func refreshRunningApps() {
-        let ids = NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier }
-        runningBundleIds = Set(ids)
+        let ids = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
+        if runningBundleIds != ids {
+            runningBundleIds = ids
+        }
     }
 
     private func setupWorkspaceObservers() {
         let nc = NSWorkspace.shared.notificationCenter
 
-        nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            Task { @MainActor in
-                self?.handleFrontmostAppChanged(app)
+        workspaceObserverTokens.append(
+            nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                Task { @MainActor in
+                    self?.handleFrontmostAppChanged(app)
+                }
             }
-        }
+        )
 
-        nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshRunningApps()
+        workspaceObserverTokens.append(
+            nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshRunningApps()
+                    self?.rebuildProviderMetadataCache()
+                }
             }
-        }
+        )
 
-        nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshRunningApps()
+        workspaceObserverTokens.append(
+            nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshRunningApps()
+                }
             }
-        }
+        )
 
-        nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                // Brief delay lets macOS finish updating on-screen window list for the new Space
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                self?.syncVisibilityForCurrentSpace()
+        workspaceObserverTokens.append(
+            nc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    // Switching desktops clears prior context's manual hide and re-evaluates visibility.
+                    self?.isManuallyHidden = false
+                    self?.manuallyHiddenBundleId = nil
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    self?.syncVisibilityForCurrentSpace()
+                }
             }
-        }
+        )
     }
 
     private func matchedNativeProvider(for app: NSRunningApplication) -> AIProvider? {
-        enabledProviders.first { $0.matches(runningApp: app) }
+        Self.bestMatchingProvider(
+            in: enabledProviders,
+            bundleId: app.bundleIdentifier,
+            bundlePath: app.bundleURL?.path
+        )
     }
 
-    /// Uses CGWindowListCopyWindowInfo(.optionOnScreenOnly) to verify whether a process
-    /// actually has a visible standard window on the CURRENT macOS Desktop / Space.
-    private func hasOnScreenWindow(forPID pid: pid_t) -> Bool {
+    private func updateManagedFrontmostState(app: NSRunningApplication?) {
+        let managed: Bool
+        if let app {
+            if app.bundleIdentifier == Bundle.main.bundleIdentifier {
+                managed = isWebWindowVisible
+            } else {
+                managed = matchedNativeProvider(for: app) != nil
+            }
+        } else {
+            managed = false
+        }
+        if isManagedContextFrontmost != managed {
+            isManagedContextFrontmost = managed
+            notifyCommandHotkeyPolicy()
+            syncTimersForCurrentState()
+        }
+    }
+
+    /// Takes a single WindowServer snapshot of on-screen layer-0 standard windows on the current Space.
+    private func snapshotOnScreenWindows() -> [OnScreenWindowInfo] {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
-            return false
+            return []
         }
+
+        var results: [OnScreenWindowInfo] = []
+        results.reserveCapacity(list.count)
         for info in list {
             guard let ownerNum = info["kCGWindowOwnerPID"] as? NSNumber,
-                  ownerNum.int32Value == pid else { continue }
+                  let winNum = info["kCGWindowNumber"] as? NSNumber else { continue }
             let layer = (info["kCGWindowLayer"] as? NSNumber)?.intValue ?? -1
             guard layer == 0 else { continue }
             if let alpha = (info["kCGWindowAlpha"] as? NSNumber)?.doubleValue, alpha <= 0.01 { continue }
-            if let boundsDict = info["kCGWindowBounds"] as? [String: Any],
-               let w = (boundsDict["Width"] as? NSNumber)?.doubleValue,
-               let h = (boundsDict["Height"] as? NSNumber)?.doubleValue,
-               w >= 200, h >= 140 {
-                return true
-            }
+            guard let boundsDict = info["kCGWindowBounds"] as? [String: Any],
+                  let x = (boundsDict["X"] as? NSNumber)?.doubleValue,
+                  let y = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+                  let w = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+                  let h = (boundsDict["Height"] as? NSNumber)?.doubleValue,
+                  w >= 200, h >= 140 else { continue }
+            let appKitFrame = CoordinateConverter.axToAppKit(CGRect(x: x, y: y, width: w, height: h))
+            results.append(OnScreenWindowInfo(pid: ownerNum.int32Value, windowNumber: winNum.intValue, frame: appKitFrame))
         }
-        return false
+        return results
+    }
+
+    private func onScreenFrames(forPID pid: pid_t, in snapshot: [OnScreenWindowInfo]) -> [NSRect] {
+        snapshot.compactMap { $0.pid == pid ? $0.frame : nil }
+    }
+
+    private func hasOnScreenWindow(forPID pid: pid_t, in snapshot: [OnScreenWindowInfo]) -> Bool {
+        snapshot.contains { $0.pid == pid }
+    }
+
+    private func isWebWindowOnScreen(in snapshot: [OnScreenWindowInfo]) -> Bool {
+        guard let controller = _webWindowController, controller.isVisible else { return false }
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let targetNum = controller.windowNumber
+        return snapshot.contains { $0.pid == myPID && $0.windowNumber == targetNum }
     }
 
     private func syncVisibilityForCurrentSpace() {
         guard !isSwitchingTab, !isDraggingTabBar else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        updateManagedFrontmostState(app: frontmost)
+
         if isPinnedVisible || !config.settings.autoHideWhenUnrelatedAppActive {
             return
         }
 
-        // Check if our own WebView window is visible on this Space
-        if isWebWindowVisible && hasOnScreenWindow(forPID: ProcessInfo.processInfo.processIdentifier) {
+        if isManuallyHidden {
+            return
+        }
+
+        let snapshot = snapshotOnScreenWindows()
+
+        // Check if our own WebView window (specifically by windowNumber) is visible on this Space
+        if isWebWindowOnScreen(in: snapshot) {
             showTabBar(force: false)
             return
         }
 
         // Check if the frontmost app is one of our managed AI apps AND actually lives on THIS Space
-        if let frontmost = NSWorkspace.shared.frontmostApplication,
-           let matched = matchedNativeProvider(for: frontmost),
-           hasOnScreenWindow(forPID: frontmost.processIdentifier) {
-            activeProviderId = matched.id
-            if isAccessibilityTrusted,
-               let axWin = AccessibilityHelper.primaryWindow(for: frontmost.processIdentifier),
-               let frame = AccessibilityHelper.getFrame(of: axWin) {
-                let safeFrame = ensureNoTopOverlap(axWindow: axWin, currentFrame: frame, force: true)
-                dockTabBarAbove(contentRect: safeFrame)
+        if let frontmost,
+           let matched = matchedNativeProvider(for: frontmost) {
+            let frames = onScreenFrames(forPID: frontmost.processIdentifier, in: snapshot)
+            if !frames.isEmpty {
+                activeProviderId = matched.id
+                if isAccessibilityTrusted,
+                   let axWin = AccessibilityHelper.matchingWindow(for: frontmost.processIdentifier, onScreenFrames: frames),
+                   let frame = AccessibilityHelper.getFrame(of: axWin) {
+                    if AccessibilityHelper.isFullScreen(axWin) {
+                        hideTabBar(manual: false)
+                        return
+                    }
+                    let safeFrame = ensureNoTopOverlap(axWindow: axWin, currentFrame: frame, force: true)
+                    dockOrHideForFrame(safeFrame, axWindow: axWin)
+                    if !isTabBarVisible && safeFrame.maxY <= maxAllowedContentTop(on: screenFor(rect: safeFrame)) + 8 {
+                        showTabBar(force: false)
+                    }
+                    return
+                }
+                showTabBar(force: false)
+                return
             }
-            showTabBar(force: false)
-            return
         }
 
-        // Otherwise, we are on another Desktop/Space (or fullscreen app) with no active AI window here.
-        hideTabBar()
+        hideTabBar(manual: false)
     }
 
     private func handleFrontmostAppChanged(_ app: NSRunningApplication?) {
@@ -1180,43 +1664,72 @@ final class WindowOrchestrator: ObservableObject {
 
         guard let app else { return }
 
-        // If our own app activated (e.g. WebView tab or Add Provider sheet), keep tab bar visible
+        // Switching to a different app releases prior context's manual hide flag.
+        if isManuallyHidden && app.bundleIdentifier != manuallyHiddenBundleId {
+            isManuallyHidden = false
+            manuallyHiddenBundleId = nil
+        }
+
+        updateManagedFrontmostState(app: app)
+
+        // If our own app activated (e.g. WebView tab or modal sheet), keep tab bar visible only for WebView
         if app.bundleIdentifier == Bundle.main.bundleIdentifier {
-            if isWebWindowVisible {
+            if isWebWindowVisible && !isManuallyHidden {
                 showTabBar(force: false)
             }
             return
         }
 
-        // Check if newly focused app is one of our managed AI apps AND visible on the current Space
         if let matched = matchedNativeProvider(for: app) {
             activeProviderId = matched.id
             _webWindowController?.hide()
-            if hasOnScreenWindow(forPID: app.processIdentifier) {
+            if isManuallyHidden {
+                return
+            }
+            let snapshot = snapshotOnScreenWindows()
+            let frames = onScreenFrames(forPID: app.processIdentifier, in: snapshot)
+            if !frames.isEmpty {
                 if isAccessibilityTrusted,
-                   let axWin = AccessibilityHelper.primaryWindow(for: app.processIdentifier),
+                   let axWin = AccessibilityHelper.matchingWindow(for: app.processIdentifier, onScreenFrames: frames),
                    let frame = AccessibilityHelper.getFrame(of: axWin) {
+                    if AccessibilityHelper.isFullScreen(axWin) {
+                        hideTabBar(manual: false)
+                        return
+                    }
                     let safeFrame = ensureNoTopOverlap(axWindow: axWin, currentFrame: frame, force: true)
-                    dockTabBarAbove(contentRect: safeFrame)
+                    dockOrHideForFrame(safeFrame, axWindow: axWin)
+                    if safeFrame.maxY <= maxAllowedContentTop(on: screenFor(rect: safeFrame)) + 8 {
+                        showTabBar(force: true)
+                    }
+                    return
                 }
                 showTabBar(force: true)
             } else {
-                // App may still be launching, unminimizing, or animating into the current Space (common with Gemini.app).
-                // Retry briefly before hiding so the tab bar reliably appears as soon as the window opens.
+                // App may still be launching, unminimizing, or animating into the current Space.
                 let targetPID = app.processIdentifier
                 let matchedId = matched.id
                 Task { @MainActor [weak self] in
                     for delayMs in [150 as UInt64, 300, 500, 700] {
                         try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-                        guard let self, !self.isSwitchingTab else { return }
+                        guard let self, !self.isSwitchingTab, !self.isManuallyHidden else { return }
                         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return }
-                        if self.hasOnScreenWindow(forPID: targetPID) {
+                        let retrySnapshot = self.snapshotOnScreenWindows()
+                        let retryFrames = self.onScreenFrames(forPID: targetPID, in: retrySnapshot)
+                        if !retryFrames.isEmpty {
                             self.activeProviderId = matchedId
                             if self.isAccessibilityTrusted,
-                               let axWin = AccessibilityHelper.primaryWindow(for: targetPID),
+                               let axWin = AccessibilityHelper.matchingWindow(for: targetPID, onScreenFrames: retryFrames),
                                let frame = AccessibilityHelper.getFrame(of: axWin) {
+                                if AccessibilityHelper.isFullScreen(axWin) {
+                                    self.hideTabBar(manual: false)
+                                    return
+                                }
                                 let safeFrame = self.ensureNoTopOverlap(axWindow: axWin, currentFrame: frame, force: true)
-                                self.dockTabBarAbove(contentRect: safeFrame)
+                                self.dockOrHideForFrame(safeFrame, axWindow: axWin)
+                                if safeFrame.maxY <= self.maxAllowedContentTop(on: self.screenFor(rect: safeFrame)) + 8 {
+                                    self.showTabBar(force: true)
+                                }
+                                return
                             }
                             self.showTabBar(force: true)
                             return
@@ -1224,96 +1737,158 @@ final class WindowOrchestrator: ObservableObject {
                     }
                     if let self, self.config.settings.autoHideWhenUnrelatedAppActive && !self.isPinnedVisible,
                        NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
-                       !self.hasOnScreenWindow(forPID: targetPID) {
-                        self.hideTabBar()
+                       !self.hasOnScreenWindow(forPID: targetPID, in: self.snapshotOnScreenWindows()) {
+                        self.hideTabBar(manual: false)
                     }
                 }
             }
         } else {
-            // Unrelated app activated (Safari, Xcode, WeChat, Finder...)
             if config.settings.autoHideWhenUnrelatedAppActive && !isPinnedVisible {
-                hideTabBar()
+                hideTabBar(manual: false)
             }
         }
     }
 
-    private func startTimers() {
-        // Low-overhead adaptive dock tracker (0.6s): skips CGWindowList/AX completely when idle or in unrelated apps.
-        trackingTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.syncTabBarWithActiveNativeWindow()
+    // MARK: - On-Demand Low-Wakeup Timers
+
+    /// Starts or stops timers according to visibility & active context so hidden/background periods
+    /// trigger near-zero idle wakeups (`IDLEW`).
+    private func syncTimersForCurrentState() {
+        // 1. Window dock tracker (0.6s): ONLY needed while tab bar is visible.
+        if isTabBarVisible {
+            if trackingTimer == nil {
+                let t = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.syncTabBarWithActiveNativeWindow()
+                    }
+                }
+                t.tolerance = 0.25
+                trackingTimer = t
+            }
+        } else {
+            trackingTimer?.invalidate()
+            trackingTimer = nil
+            trackingIdleTickCount = 0
+        }
+
+        // 2. Clock tick & background CLI quota refresh (30s): ONLY needed while tab bar is visible.
+        if isTabBarVisible {
+            if quotaPollTimer == nil {
+                let t = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.isTabBarVisible else { return }
+                        self.clockTick = Date()
+                        async let codex: Void = self.refreshCodexQuotaIfVisible()
+                        async let gemini: Void = self.refreshGeminiQuotaIfVisible()
+                        _ = await (codex, gemini)
+                    }
+                }
+                t.tolerance = 4.0
+                quotaPollTimer = t
+            }
+        } else {
+            quotaPollTimer?.invalidate()
+            quotaPollTimer = nil
+        }
+
+        // 3. Claude UI quota scanner (2.0s): ONLY needed when tab bar is visible AND Claude is frontmost.
+        let needClaudeScanner = isTabBarVisible && isManagedContextFrontmost && activeProviderId == "claude"
+        if needClaudeScanner {
+            if uiQuotaScanTimer == nil {
+                let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.pollActiveUIQuotaIfVisible()
+                    }
+                }
+                t.tolerance = 0.5
+                uiQuotaScanTimer = t
+            }
+        } else {
+            uiQuotaScanTimer?.invalidate()
+            uiQuotaScanTimer = nil
+        }
+
+        // 4. Accessibility & external JSON config poll: 4s when visible, 12s when hidden.
+        let desiredTrustInterval: TimeInterval = isTabBarVisible ? 4.0 : 12.0
+        if trustPollTimer == nil || trustPollInterval != desiredTrustInterval {
+            trustPollTimer?.invalidate()
+            trustPollInterval = desiredTrustInterval
+            let t = Timer.scheduledTimer(withTimeInterval: desiredTrustInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.pollTrustAndExternalConfig()
+                }
+            }
+            t.tolerance = isTabBarVisible ? 1.0 : 3.0
+            trustPollTimer = t
+        }
+    }
+
+    private func pollTrustAndExternalConfig() {
+        let wasTrusted = isAccessibilityTrusted
+        let nowTrusted = AccessibilityHelper.isTrusted(prompt: false)
+        if isAccessibilityTrusted != nowTrusted {
+            isAccessibilityTrusted = nowTrusted
+        }
+
+        if isTabBarVisible {
+            let smState = StageManagerDetector.currentState()
+            if stageManagerState != smState {
+                stageManagerState = smState
             }
         }
-        trackingTimer?.tolerance = 0.2
 
-        // Polls Accessibility trust and external edits to providers.json / usage.json (3.0s)
-        trustPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                let wasTrusted = self.isAccessibilityTrusted
-                self.isAccessibilityTrusted = AccessibilityHelper.isTrusted(prompt: false)
-                if self.isTabBarVisible {
-                    self.stageManagerState = StageManagerDetector.currentState()
-                }
-
-                if let diskMod = Self.fileModDate(at: self.configStore.configURL),
-                   diskMod != self.lastLoadedConfigModDate {
-                    self.reloadConfig(showHint: false)
-                }
-
-                let usageMod = self.usageStore.modDate()
-                if usageMod != self.lastLoadedUsageModDate, let usage = try? self.usageStore.load() {
-                    self.usageConfig = usage
-                    self.lastLoadedUsageModDate = usageMod
-                }
-
-                if !wasTrusted && self.isAccessibilityTrusted {
-                    self.statusHint = L10n.t("辅助功能权限已生效", "Accessibility permission granted")
-                    self.clearHintSoon()
-                    self.alignActiveWindowToWorkspace()
-                }
-            }
+        if let diskMod = Self.fileModDate(at: configStore.configURL),
+           diskMod != lastLoadedConfigModDate {
+            reloadConfig(showHint: false)
         }
-        trustPollTimer?.tolerance = 0.6
 
-        // Refreshes minute-granularity countdown labels every 30s (only while tab bar is visible)
-        // and runs background CLI quota refreshes for Codex (ChatGPT) and Antigravity (Gemini).
-        quotaPollTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isTabBarVisible else { return }
-                self.clockTick = Date()
-                async let codex: Void = self.refreshCodexQuotaIfVisible()
-                async let gemini: Void = self.refreshGeminiQuotaIfVisible()
-                _ = await (codex, gemini)
+        let usageMod = usageStore.modDate()
+        if usageMod != lastLoadedUsageModDate, let usage = try? usageStore.load() {
+            if usageConfig != usage {
+                usageConfig = usage
+                clockTick = Date()
             }
+            lastLoadedUsageModDate = usageMod
         }
-        quotaPollTimer?.tolerance = 3.0
 
-        // Pointer-gated 2.0s UI quota detector (only runs when user recently moved/clicked in Gemini/Claude)
-        uiQuotaScanTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.pollActiveUIQuotaIfVisible()
-            }
+        if !wasTrusted && isAccessibilityTrusted {
+            setStatusHint(L10n.t("辅助功能权限已生效", "Accessibility permission granted"))
+            alignActiveWindowToWorkspace()
         }
-        uiQuotaScanTimer?.tolerance = 0.4
     }
 
     private func syncTabBarWithActiveNativeWindow() {
         guard !isDraggingTabBar, !isSwitchingTab else { return }
 
-        // Auto-recover visibility: fast zero-cost bundleId check first before touching CGWindowList/AX.
+        // If hidden, never override a manual ⌃⌥Space hide in the same context.
         if !isTabBarVisible {
-            guard let frontmost = NSWorkspace.shared.frontmostApplication,
-                  let matched = matchedNativeProvider(for: frontmost) else {
+            let frontmost = NSWorkspace.shared.frontmostApplication
+            guard Self.shouldAutoRecoverVisibility(
+                isTabBarVisible: isTabBarVisible,
+                isManuallyHidden: isManuallyHidden,
+                frontmostBundleId: frontmost?.bundleIdentifier,
+                manuallyHiddenBundleId: manuallyHiddenBundleId
+            ),
+            let frontmost,
+            let matched = matchedNativeProvider(for: frontmost) else {
                 return
             }
-            if hasOnScreenWindow(forPID: frontmost.processIdentifier) {
+            let snapshot = snapshotOnScreenWindows()
+            let frames = onScreenFrames(forPID: frontmost.processIdentifier, in: snapshot)
+            if !frames.isEmpty {
                 activeProviderId = matched.id
                 if isAccessibilityTrusted,
-                   let axWin = AccessibilityHelper.primaryWindow(for: frontmost.processIdentifier),
+                   let axWin = AccessibilityHelper.matchingWindow(for: frontmost.processIdentifier, onScreenFrames: frames),
                    let frame = AccessibilityHelper.getFrame(of: axWin) {
+                    if AccessibilityHelper.isFullScreen(axWin) {
+                        return
+                    }
                     let safeFrame = ensureNoTopOverlap(axWindow: axWin, currentFrame: frame, force: true)
-                    dockTabBarAbove(contentRect: safeFrame)
+                    dockOrHideForFrame(safeFrame, axWindow: axWin)
+                    if safeFrame.maxY <= maxAllowedContentTop(on: screenFor(rect: safeFrame)) + 8 {
+                        showTabBar(force: true)
+                    }
+                    return
                 }
                 showTabBar(force: true)
             }
@@ -1328,19 +1903,18 @@ final class WindowOrchestrator: ObservableObject {
             return
         }
 
-        // If user switched to another Space/Desktop or hid/minimized the AI window, hide the tab bar cleanly.
+        // Take ONE WindowServer snapshot per tick and reuse it for both visibility & window matching.
+        let snapshot = snapshotOnScreenWindows()
+        let frontmost = NSWorkspace.shared.frontmostApplication
+
         if !isPinnedVisible && config.settings.autoHideWhenUnrelatedAppActive && Date() > manualSummonGraceUntil {
-            let webOnScreen = isWebWindowVisible
-                && hasOnScreenWindow(forPID: ProcessInfo.processInfo.processIdentifier)
+            let webOnScreen = isWebWindowOnScreen(in: snapshot)
             let nativeAIOnScreen: Bool = {
-                guard let frontmost = NSWorkspace.shared.frontmostApplication,
-                      matchedNativeProvider(for: frontmost) != nil else {
-                    return false
-                }
-                return hasOnScreenWindow(forPID: frontmost.processIdentifier)
+                guard let frontmost, matchedNativeProvider(for: frontmost) != nil else { return false }
+                return hasOnScreenWindow(forPID: frontmost.processIdentifier, in: snapshot)
             }()
             if !webOnScreen && !nativeAIOnScreen {
-                hideTabBar()
+                hideTabBar(manual: false)
                 return
             }
         }
@@ -1348,33 +1922,49 @@ final class WindowOrchestrator: ObservableObject {
         // Only poll AX window move/resize when user actually interacted recently.
         guard activeInput, isAccessibilityTrusted else { return }
         guard let active = activeProvider, active.kind == .nativeApp else { return }
-        guard let frontmost = NSWorkspace.shared.frontmostApplication,
-              active.matches(runningApp: frontmost),
-              hasOnScreenWindow(forPID: frontmost.processIdentifier),
-              let axWin = AccessibilityHelper.primaryWindow(for: frontmost.processIdentifier),
+        guard let frontmost,
+              matchedNativeProvider(for: frontmost)?.id == active.id else { return }
+        let frames = onScreenFrames(forPID: frontmost.processIdentifier, in: snapshot)
+        guard !frames.isEmpty,
+              let axWin = AccessibilityHelper.matchingWindow(for: frontmost.processIdentifier, onScreenFrames: frames),
               let rawFrame = AccessibilityHelper.getFrame(of: axWin) else {
             return
         }
 
-        // If user dragged or maximized the AI window up into the tab bar strip, push its top cleanly below the bar.
-        let frame = ensureNoTopOverlap(axWindow: axWin, currentFrame: rawFrame, force: false)
+        if AccessibilityHelper.isFullScreen(axWin) {
+            hideTabBar(manual: false)
+            return
+        }
 
+        let frame = ensureNoTopOverlap(axWindow: axWin, currentFrame: rawFrame, force: false)
+        let screen = screenFor(rect: frame)
+        if !isPinnedVisible && frame.maxY > maxAllowedContentTop(on: screen) + 8 {
+            hideTabBar(manual: false)
+            return
+        }
+
+        // Compare against the ALREADY-CLAMPED target rect so we never spam `setFrame` on unreachable edges.
         guard let panel = tabBarPanel else { return }
-        let expectedX = frame.origin.x
-        let expectedWidth = frame.width
-        let deltaX = abs(panel.frame.origin.x - expectedX)
-        let deltaW = abs(panel.frame.width - expectedWidth)
-        let deltaY = abs(panel.frame.origin.y - (frame.maxY + gapBetweenBarAndWindow))
+        let targetBarRect = desiredTabBarRect(above: frame)
+        let deltaX = abs(panel.frame.origin.x - targetBarRect.origin.x)
+        let deltaY = abs(panel.frame.origin.y - targetBarRect.origin.y)
+        let deltaW = abs(panel.frame.width - targetBarRect.width)
 
         if deltaX > 3 || deltaW > 3 || deltaY > 3 {
-            dockTabBarAbove(contentRect: frame)
+            panel.setFrame(targetBarRect, display: true)
         }
     }
 
-    private func clearHintSoon() {
-        Task { @MainActor in
+    private func setStatusHint(_ message: String?, autoClear: Bool = true) {
+        clearHintTask?.cancel()
+        clearHintTask = nil
+        statusHint = message
+        guard autoClear, message != nil else { return }
+        clearHintTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_800_000_000)
-            self.statusHint = nil
+            guard !Task.isCancelled else { return }
+            self?.statusHint = nil
+            self?.clearHintTask = nil
         }
     }
 }

@@ -2,6 +2,7 @@
   "version": 1,
   "settings": {
     "layoutMode": "auto",
+    "glassStyle": "clear",
     "autoHideWhenUnrelatedAppActive": true,
     "autoAlignWindows": true,
     "globalCommandShortcuts": false,

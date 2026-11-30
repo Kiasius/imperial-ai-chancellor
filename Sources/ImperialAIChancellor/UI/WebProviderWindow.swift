@@ -7,11 +7,13 @@ import WebKit
 final class WebProviderWindowController: NSObject, WKUIDelegate, WKNavigationDelegate {
     private let window: NSWindow
     private var webViews: [String: WKWebView] = [:]
+    private var loadedURLs: [String: String] = [:]
     private var currentProviderId: String?
     private let containerView: NSView
 
     var isVisible: Bool { window.isVisible }
     var windowFrame: NSRect { window.frame }
+    var windowNumber: Int { window.windowNumber }
 
     var onWindowMovedOrResized: ((NSRect) -> Void)?
 
@@ -52,7 +54,7 @@ final class WebProviderWindowController: NSObject, WKUIDelegate, WKNavigationDel
     func show(provider: AIProvider, frame: NSRect) {
         let webView = webViewFor(provider: provider)
 
-        if currentProviderId != provider.id {
+        if currentProviderId != provider.id || webView.superview == nil || webView.isHidden {
             containerView.subviews.forEach { $0.isHidden = true }
             if webView.superview == nil {
                 webView.frame = containerView.bounds
@@ -83,14 +85,47 @@ final class WebProviderWindowController: NSObject, WKUIDelegate, WKNavigationDel
         window.orderOut(nil)
     }
 
+    /// Removes and stops a specific cached WebView (e.g., when the tab is deleted or its URL changes).
+    func removeWebView(for providerId: String) {
+        if let webView = webViews.removeValue(forKey: providerId) {
+            webView.stopLoading()
+            webView.uiDelegate = nil
+            webView.navigationDelegate = nil
+            webView.removeFromSuperview()
+        }
+        loadedURLs.removeValue(forKey: providerId)
+        if currentProviderId == providerId {
+            currentProviderId = nil
+            window.orderOut(nil)
+        }
+    }
+
+    /// Tears down cached WebViews for providers that were removed, disabled, or had their URL changed.
+    func pruneWebViews(keeping activeWebProviders: [AIProvider]) {
+        let activeById = Dictionary(uniqueKeysWithValues: activeWebProviders.map { ($0.id, $0) })
+        let existingIds = Array(webViews.keys)
+        for id in existingIds {
+            guard let provider = activeById[id] else {
+                removeWebView(for: id)
+                continue
+            }
+            if let expectedURL = provider.url, loadedURLs[id] != expectedURL {
+                removeWebView(for: id)
+            }
+        }
+    }
+
     private func webViewFor(provider: AIProvider) -> WKWebView {
         if let existing = webViews[provider.id] {
-            return existing
+            if loadedURLs[provider.id] == provider.url {
+                return existing
+            }
+            removeWebView(for: provider.id)
         }
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
 
         let webView = WKWebView(frame: containerView.bounds, configuration: config)
         webView.uiDelegate = self
@@ -98,8 +133,11 @@ final class WebProviderWindowController: NSObject, WKUIDelegate, WKNavigationDel
         webView.allowsBackForwardNavigationGestures = true
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
-        if let urlStr = provider.url, let url = URL(string: urlStr) {
+        if let urlStr = provider.url,
+           AddProviderValidation.isValidWebURL(urlStr),
+           let url = URL(string: urlStr) {
             webView.load(URLRequest(url: url))
+            loadedURLs[provider.id] = urlStr
         }
 
         webViews[provider.id] = webView
@@ -111,14 +149,17 @@ final class WebProviderWindowController: NSObject, WKUIDelegate, WKNavigationDel
         onWindowMovedOrResized?(window.frame)
     }
 
-    // Handle target="_blank" popups cleanly
+    // Handle target="_blank" links safely: only allow explicit user link clicks with http/https URLs.
     func webView(
         _ webView: WKWebView,
         createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+        if navigationAction.targetFrame == nil,
+           navigationAction.navigationType == .linkActivated,
+           let url = navigationAction.request.url,
+           AddProviderValidation.isValidWebURL(url.absoluteString) {
             NSWorkspace.shared.open(url)
         }
         return nil

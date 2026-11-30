@@ -93,9 +93,9 @@ cat > "$STAGE_CONTENTS/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.0</string>
+  <string>0.6.0</string>
   <key>CFBundleVersion</key>
-  <string>5</string>
+  <string>6</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -104,11 +104,13 @@ cat > "$STAGE_CONTENTS/Info.plist" <<EOF
   <true/>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © 2026 Keping Ruan (阮柯平). All rights reserved.</string>
-  <key>ImperialWorkspacePath</key>
-  <string>$ROOT_DIR</string>
 </dict>
 </plist>
 EOF
+
+# Local development builds point back to the repo workspace config safely via plutil XML escaping.
+# Do NOT redistribute build/Imperial AI Chancellor.app publicly; use scripts/package-release.sh instead.
+plutil -insert ImperialWorkspacePath -string "$ROOT_DIR" "$STAGE_CONTENTS/Info.plist"
 
 xattr -cr "$STAGE_BUNDLE" 2>/dev/null || true
 if [[ "$SIGN_ID" == "-" ]]; then

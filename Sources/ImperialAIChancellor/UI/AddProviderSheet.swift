@@ -1,6 +1,37 @@
 import AppKit
 import SwiftUI
 
+enum AddProviderValidation {
+    static func isValidWebURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    static func uniqueProviderId(for name: String, existingIds: Set<String>) -> String {
+        let slug = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" }
+        let base = slug.isEmpty ? "ai" : slug
+        if !existingIds.contains(base) {
+            return base
+        }
+        var suffix = 2
+        while existingIds.contains("\(base)-\(suffix)") {
+            suffix += 1
+        }
+        return "\(base)-\(suffix)"
+    }
+}
+
 struct AddProviderSheetView: View {
     @State private var kind: ProviderKind = .nativeApp
     @State private var name: String = ""
@@ -10,6 +41,7 @@ struct AddProviderSheetView: View {
     @State private var accentHex: String = "#7C5CFF"
     @State private var errorMessage: String?
 
+    let existingIds: Set<String>
     let onAdd: (AIProvider) -> Void
     let onCancel: () -> Void
 
@@ -140,11 +172,7 @@ struct AddProviderSheetView: View {
             return
         }
 
-        let slug = trimmedName
-            .lowercased()
-            .replacingOccurrences(of: " ", with: "-")
-            .filter { $0.isLetter || $0.isNumber || $0 == "-" }
-        let uniqueId = (slug.isEmpty ? "ai" : slug) + "-" + String(Int.random(in: 100...999))
+        let uniqueId = AddProviderValidation.uniqueProviderId(for: trimmedName, existingIds: existingIds)
 
         switch kind {
         case .nativeApp:
@@ -165,8 +193,8 @@ struct AddProviderSheetView: View {
             ))
         case .web:
             let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let parsed = URL(string: trimmedURL), parsed.scheme?.hasPrefix("http") == true else {
-                errorMessage = L10n.t("请输入合法的 http/https 网址。", "Please enter a valid http/https URL.")
+            guard AddProviderValidation.isValidWebURL(trimmedURL) else {
+                errorMessage = L10n.t("请输入包含有效域名的 http/https 网址。", "Please enter a valid http/https URL with a host.")
                 return
             }
             onAdd(AIProvider(
@@ -188,8 +216,9 @@ struct AddProviderSheetView: View {
 final class AddProviderWindowPresenter {
     private var window: NSWindow?
 
-    func present(onAdd: @escaping (AIProvider) -> Void) {
+    func present(existingIds: Set<String>, onAdd: @escaping (AIProvider) -> Void) {
         if let existing = window {
+            existing.title = L10n.t("Imperial AI Chancellor — 添加 AI", "Imperial AI Chancellor — Add Provider")
             NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
             return
@@ -206,6 +235,7 @@ final class AddProviderWindowPresenter {
         win.center()
 
         let rootView = AddProviderSheetView(
+            existingIds: existingIds,
             onAdd: { [weak self] provider in
                 onAdd(provider)
                 self?.close()

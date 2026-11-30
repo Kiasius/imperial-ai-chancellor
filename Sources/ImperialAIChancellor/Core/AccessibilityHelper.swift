@@ -12,6 +12,7 @@ enum AccessibilityHelper {
     private static let attrRole = "AXRole" as CFString
     private static let attrSubrole = "AXSubrole" as CFString
     private static let attrMinimized = "AXMinimized" as CFString
+    private static let attrFullScreen = "AXFullScreen" as CFString
     private static let actionRaise = "AXRaise" as CFString
 
     static func isTrusted(prompt: Bool = false) -> Bool {
@@ -42,29 +43,75 @@ enum AccessibilityHelper {
         openAccessibilitySettings()
     }
 
-    static func primaryWindow(for pid: pid_t) -> AXUIElement? {
+    static func isFullScreen(_ window: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, attrFullScreen, &value) == .success,
+              let flag = value as? Bool else {
+            return false
+        }
+        return flag
+    }
+
+    static func candidateWindows(for pid: pid_t) -> [AXUIElement] {
         let appElement = AXUIElementCreateApplication(pid)
+        var ordered: [AXUIElement] = []
 
-        if let focused = copyElement(appElement, attribute: attrFocusedWindow),
-           isUsableWindow(focused) {
-            return focused
+        func appendUnique(_ el: AXUIElement) {
+            if !ordered.contains(where: { CFEqual($0, el) }) {
+                ordered.append(el)
+            }
         }
 
-        if let main = copyElement(appElement, attribute: attrMainWindow),
-           isUsableWindow(main) {
-            return main
+        if let focused = copyElement(appElement, attribute: attrFocusedWindow), isUsableWindow(focused) {
+            appendUnique(focused)
+        }
+        if let main = copyElement(appElement, attribute: attrMainWindow), isUsableWindow(main) {
+            appendUnique(main)
         }
 
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, attrWindows, &windowsRef) == .success,
+           let windows = windowsRef as? [AXUIElement] {
+            let usable = windows
+                .filter { isUsableWindow($0) }
+                .sorted { windowArea($0) > windowArea($1) }
+            for w in usable {
+                appendUnique(w)
+            }
+        }
+        return ordered
+    }
+
+    /// Selects a usable AX window whose geometry matches one of the current Space's on-screen
+    /// `CGWindowList` frames (preventing accidental manipulation of off-Space windows).
+    static func matchingWindow(for pid: pid_t, onScreenFrames: [NSRect]) -> AXUIElement? {
+        guard !onScreenFrames.isEmpty else { return nil }
+        let candidates = candidateWindows(for: pid)
+        for window in candidates {
+            guard let frame = getFrame(of: window) else { continue }
+            if onScreenFrames.contains(where: { framesRoughlyMatch(frame, $0) }) {
+                return window
+            }
+        }
+        return nil
+    }
+
+    private static func framesRoughlyMatch(_ lhs: NSRect, _ rhs: NSRect, tolerance: CGFloat = 12) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= tolerance
+            && abs(lhs.origin.y - rhs.origin.y) <= tolerance
+            && abs(lhs.width - rhs.width) <= tolerance
+            && abs(lhs.height - rhs.height) <= tolerance
+    }
+
+    static func primaryWindow(for pid: pid_t) -> AXUIElement? {
+        if let first = candidateWindows(for: pid).first {
+            return first
+        }
+        let appElement = AXUIElementCreateApplication(pid)
         var windowsRef: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(appElement, attrWindows, &windowsRef)
         guard status == .success, let windows = windowsRef as? [AXUIElement], !windows.isEmpty else {
             return nil
-        }
-
-        // Prefer a standard non-minimized window with substantial area.
-        let candidates = windows.filter { isUsableWindow($0) }
-        if let best = candidates.max(by: { windowArea($0) < windowArea($1) }) {
-            return best
         }
         return windows.first
     }

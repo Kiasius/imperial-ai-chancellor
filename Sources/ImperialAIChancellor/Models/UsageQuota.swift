@@ -13,6 +13,7 @@ struct ProviderQuota: Codable, Equatable, Sendable {
     var weeklyLabel: String?
 
     var source: String?
+    var weeklySource: String?
     var updatedAt: Date?
     var usageURL: String?
 
@@ -40,19 +41,19 @@ struct ProviderQuota: Codable, Equatable, Sendable {
     }
 
     func effectiveRemainingPercent(now: Date = Date()) -> Int? {
-        effectivePercent(remainingPercent, resetAt: resetAt, now: now)
+        effectivePercent(remainingPercent, resetAt: resetAt, isLiveCLI: isPrimaryLiveCLISource, now: now)
     }
 
     func effectiveWeeklyRemainingPercent(now: Date = Date()) -> Int? {
-        effectivePercent(weeklyRemainingPercent, resetAt: weeklyResetAt, now: now)
+        effectivePercent(weeklyRemainingPercent, resetAt: weeklyResetAt, isLiveCLI: isWeeklyLiveCLISource, now: now)
     }
 
     func formattedCountdown(now: Date = Date()) -> String? {
-        formatCountdown(to: resetAt, now: now)
+        formatCountdown(to: resetAt, isLiveCLI: isPrimaryLiveCLISource, now: now)
     }
 
     func formattedWeeklyCountdown(now: Date = Date()) -> String? {
-        formatCountdown(to: weeklyResetAt, now: now)
+        formatCountdown(to: weeklyResetAt, isLiveCLI: isWeeklyLiveCLISource, now: now)
     }
 
     func formattedResetClock(now: Date = Date()) -> String? {
@@ -101,29 +102,37 @@ struct ProviderQuota: Codable, Equatable, Sendable {
 
     // MARK: - Helpers
 
-    private var isLiveCLISource: Bool {
-        source == CodexQuotaReader.source || source == GeminiQuotaReader.source
+    private static func isLiveCLISourceName(_ name: String?) -> Bool {
+        name == CodexQuotaReader.source || name == GeminiQuotaReader.source
     }
 
-    private func awaitsLiveRefresh(after resetAt: Date, now: Date) -> Bool {
-        isLiveCLISource && resetAt <= now && (updatedAt ?? .distantPast) < resetAt
+    private var isPrimaryLiveCLISource: Bool {
+        Self.isLiveCLISourceName(source)
     }
 
-    private func effectivePercent(_ raw: Int?, resetAt: Date?, now: Date) -> Int? {
+    private var isWeeklyLiveCLISource: Bool {
+        Self.isLiveCLISourceName(weeklySource ?? source)
+    }
+
+    private func awaitsLiveRefresh(after resetAt: Date, isLiveCLI: Bool, now: Date) -> Bool {
+        isLiveCLI && resetAt <= now && (updatedAt ?? .distantPast) < resetAt
+    }
+
+    private func effectivePercent(_ raw: Int?, resetAt: Date?, isLiveCLI: Bool, now: Date) -> Int? {
         guard let raw else { return nil }
         if let resetAt, now >= resetAt {
-            if awaitsLiveRefresh(after: resetAt, now: now) { return nil }
-            if !isLiveCLISource { return 100 }
+            if awaitsLiveRefresh(after: resetAt, isLiveCLI: isLiveCLI, now: now) { return nil }
+            if !isLiveCLI { return 100 }
         }
         return max(0, min(100, raw))
     }
 
-    private func formatCountdown(to target: Date?, now: Date) -> String? {
+    private func formatCountdown(to target: Date?, isLiveCLI: Bool, now: Date) -> String? {
         guard let target else { return nil }
         let interval = target.timeIntervalSince(now)
         if interval <= 0 {
-            if awaitsLiveRefresh(after: target, now: now) { return L10n.t("待同步", "Syncing") }
-            return isLiveCLISource ? nil : L10n.t("已恢复", "Reset")
+            if awaitsLiveRefresh(after: target, isLiveCLI: isLiveCLI, now: now) { return L10n.t("待同步", "Syncing") }
+            return isLiveCLI ? nil : L10n.t("已恢复", "Reset")
         }
         let seconds = Int(interval)
         let days = seconds / 86400
@@ -137,6 +146,17 @@ struct ProviderQuota: Codable, Equatable, Sendable {
             return minutes > 0 ? "\(hours)h\(minutes)m" : "\(hours)h"
         }
         return "\(max(1, minutes))m"
+    }
+
+    /// Preserves the weekly window's live CLI source semantics when the user manually edits only the short window.
+    mutating func applyManualShortWindowEdit(remainingPercent: Int, resetAt: Date?, now: Date = Date()) {
+        if weeklySource == nil, (weeklyRemainingPercent != nil || weeklyResetAt != nil), Self.isLiveCLISourceName(source) {
+            weeklySource = source
+        }
+        self.remainingPercent = remainingPercent
+        self.resetAt = resetAt
+        self.source = "manual"
+        self.updatedAt = now
     }
 
     private static func formatClock(_ target: Date?, now: Date) -> String? {

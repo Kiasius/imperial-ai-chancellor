@@ -2,11 +2,15 @@ import Darwin
 import Foundation
 
 /// Reads the signed-in Gemini / Antigravity account quota in the background via the official
-/// bundled `agy` CLI (`--print /usage --output-format json`), consuming zero model tokens.
+/// bundled `agy` CLI (`--disable-slash-commands=false --print /usage --output-format json`),
+/// consuming zero model tokens when handled as a built-in `/usage` slash command.
 enum GeminiQuotaReader {
     static let bundleID = "com.google.GeminiMacOS"
+    static let expectedTeamID = "EQHXZ8M8AV"
     static let source = "agy_cli"
     static let usagePage = "https://antigravity.google"
+    private static let defaultCLIPath = "/Applications/Gemini.app/Contents/Helpers/agy"
+    private static let maxOutputBytes = 1_048_576
 
     @MainActor
     static func supports(_ provider: AIProvider) -> Bool {
@@ -20,26 +24,44 @@ enum GeminiQuotaReader {
     static func executable(in appURL: URL) -> URL? {
         guard Bundle(url: appURL)?.bundleIdentifier == bundleID else { return nil }
         let candidate = appURL.appendingPathComponent("Contents/Helpers/agy")
-        return FileManager.default.isExecutableFile(atPath: candidate.path) ? candidate : nil
+        return BundleSecurityVerifier.isExecutableContained(candidate, inside: appURL) ? candidate : nil
     }
 
-    enum ReadError: LocalizedError {
+    enum ReadError: LocalizedError, Equatable {
+        case untrustedBundle
         case launch
+        case ioError
         case timeout
-        case notSignedIn
+        case cancelled
+        case notSignedIn(cliPath: String)
+        case processFailed(Int32)
         case invalidOutput
         case missingQuota
 
         var errorDescription: String? {
             switch self {
+            case .untrustedBundle:
+                return L10n.t(
+                    "Gemini 应用签名校验未通过，已跳过自动执行内置 Antigravity CLI。",
+                    "Gemini bundle code-signature verification failed; skipped executing bundled Antigravity CLI."
+                )
             case .launch:
                 return L10n.t("无法启动 Antigravity CLI（agy）。", "Failed to start the Antigravity CLI (agy).")
+            case .ioError:
+                return L10n.t("读取 Antigravity CLI 输出时发生管道错误。", "Pipe I/O error while reading Antigravity CLI output.")
             case .timeout:
                 return L10n.t("读取 Gemini 额度超时，请稍后重试。", "Timed out reading Gemini quota. Please try again.")
-            case .notSignedIn:
+            case .cancelled:
+                return L10n.t("已取消读取 Gemini 额度。", "Gemini quota sync was cancelled.")
+            case let .notSignedIn(cliPath):
                 return L10n.t(
-                    "Antigravity CLI 尚未登录，请在终端运行 \"/Applications/Gemini.app/Contents/Helpers/agy\" acp --login 完成一次登录。",
-                    "Antigravity CLI is not signed in. Run \"/Applications/Gemini.app/Contents/Helpers/agy\" acp --login in Terminal once."
+                    "Antigravity CLI 尚未登录，请在终端运行 \"\(cliPath)\" acp --login 完成一次登录。",
+                    "Antigravity CLI is not signed in. Run \"\(cliPath)\" acp --login in Terminal once."
+                )
+            case let .processFailed(code):
+                return L10n.t(
+                    "Antigravity CLI 异常退出（退出码 \(code)），请检查登录状态和网络。",
+                    "Antigravity CLI exited with status \(code). Check your sign-in state and network."
                 )
             case .invalidOutput:
                 return L10n.t("Antigravity CLI 返回格式异常，请稍后重试。", "Unexpected response format from Antigravity CLI. Please try again.")
@@ -82,13 +104,31 @@ enum GeminiQuotaReader {
         }
     }
 
-    static func read(executable: URL, timeout: TimeInterval = 18) throws -> ProviderQuota {
+    static func read(executable: URL, appURL: URL? = nil, timeout: TimeInterval = 18) throws -> ProviderQuota {
+        if Task.isCancelled { throw ReadError.cancelled }
+
+        if let appURL {
+            guard BundleSecurityVerifier.verifyVendorBundle(
+                appURL: appURL,
+                containing: executable,
+                expectedTeamID: expectedTeamID
+            ) else {
+                throw ReadError.untrustedBundle
+            }
+        }
+
+        let cliPath = executable.path.isEmpty ? defaultCLIPath : executable.path
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
 
         let process = Process()
         process.executableURL = executable
-        process.arguments = ["--print", "/usage", "--output-format", "json", "--print-timeout", "14s"]
+        process.arguments = [
+            "--disable-slash-commands=false",
+            "--print", "/usage",
+            "--output-format", "json",
+            "--print-timeout", "14s"
+        ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
@@ -101,14 +141,13 @@ enum GeminiQuotaReader {
 
         let outFD = stdoutPipe.fileHandleForReading.fileDescriptor
         let errFD = stderrPipe.fileHandleForReading.fileDescriptor
-        let deadline = Date().addingTimeInterval(timeout)
+        let deadline = DispatchTime.now() + timeout
 
         var outData = Data()
         var errData = Data()
         var outOpen = true
         var errOpen = true
         var buffer = [UInt8](repeating: 0, count: 4096)
-        var timedOut = false
 
         defer {
             if process.isRunning { process.terminate() }
@@ -118,56 +157,73 @@ enum GeminiQuotaReader {
         }
 
         while outOpen || errOpen {
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
-                timedOut = true
-                break
+            if Task.isCancelled { throw ReadError.cancelled }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            if nowNs >= deadline.uptimeNanoseconds {
+                throw ReadError.timeout
             }
 
             var fds: [pollfd] = []
-            if outOpen { fds.append(pollfd(fd: outFD, events: Int16(POLLIN | POLLHUP), revents: 0)) }
-            if errOpen { fds.append(pollfd(fd: errFD, events: Int16(POLLIN | POLLHUP), revents: 0)) }
+            if outOpen { fds.append(pollfd(fd: outFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)) }
+            if errOpen { fds.append(pollfd(fd: errFD, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)) }
 
-            let waitMs = Int32(max(1, min(250, Int(remaining * 1000))))
+            let remainingMs = Int32(min(200, max(1, (deadline.uptimeNanoseconds - nowNs + 999_999) / 1_000_000)))
             let ready = fds.withUnsafeMutableBufferPointer { ptr -> Int32 in
-                poll(ptr.baseAddress, nfds_t(ptr.count), waitMs)
+                poll(ptr.baseAddress, nfds_t(ptr.count), remainingMs)
             }
             if ready < 0 {
                 if errno == EINTR { continue }
-                break
+                throw ReadError.ioError
             }
             if ready == 0 {
-                // Early exit if agy prompted for interactive auth on stdout/stderr
-                if containsAuthPrompt(outData) || containsAuthPrompt(errData) {
-                    throw ReadError.notSignedIn
-                }
                 continue
             }
 
             for pfd in fds {
                 guard pfd.revents != 0 else { continue }
+                if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 {
+                    throw ReadError.ioError
+                }
+
                 let n = Darwin.read(pfd.fd, &buffer, buffer.count)
                 if n > 0 {
                     if pfd.fd == outFD {
+                        guard outData.count + n <= maxOutputBytes else { throw ReadError.invalidOutput }
                         outData.append(buffer, count: n)
+                        if containsAuthPrompt(tailSlice(of: outData)) {
+                            throw ReadError.notSignedIn(cliPath: cliPath)
+                        }
                     } else {
+                        guard errData.count + n <= maxOutputBytes else { throw ReadError.invalidOutput }
                         errData.append(buffer, count: n)
+                        if containsAuthPrompt(tailSlice(of: errData)) {
+                            throw ReadError.notSignedIn(cliPath: cliPath)
+                        }
                     }
-                    if containsAuthPrompt(outData) || containsAuthPrompt(errData) {
-                        throw ReadError.notSignedIn
-                    }
-                } else {
+                } else if n == 0 {
                     if pfd.fd == outFD { outOpen = false } else { errOpen = false }
+                } else {
+                    if errno == EINTR { continue }
+                    throw ReadError.ioError
                 }
             }
         }
 
-        if timedOut {
-            throw ReadError.timeout
+        // Wait for clean exit within the remaining monotonic deadline before trusting stdout.
+        while process.isRunning {
+            if Task.isCancelled { throw ReadError.cancelled }
+            if DispatchTime.now().uptimeNanoseconds >= deadline.uptimeNanoseconds {
+                throw ReadError.timeout
+            }
+            Thread.sleep(forTimeInterval: 0.02)
         }
 
-        if containsAuthPrompt(outData) || containsAuthPrompt(errData) {
-            throw ReadError.notSignedIn
+        if containsAuthPrompt(tailSlice(of: outData)) || containsAuthPrompt(tailSlice(of: errData)) {
+            throw ReadError.notSignedIn(cliPath: cliPath)
+        }
+
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw ReadError.processFailed(process.terminationStatus)
         }
 
         return try parseUsageJSON(outData)
@@ -188,6 +244,11 @@ enum GeminiQuotaReader {
         do {
             envelope = try JSONDecoder().decode(Envelope.self, from: jsonData)
         } catch {
+            throw ReadError.invalidOutput
+        }
+
+        if let cmdName = envelope.command?.name?.lowercased(), !cmdName.isEmpty,
+           cmdName != "usage" && cmdName != "/usage" {
             throw ReadError.invalidOutput
         }
 
@@ -216,9 +277,9 @@ enum GeminiQuotaReader {
                 || ($0.name ?? "").lowercased().contains("weekly")
         })
 
-        let shortPct = percentFromFraction(fiveHourBucket?.remainingFraction)
+        let shortPct = try percentFromFraction(fiveHourBucket?.remainingFraction)
         let shortReset = parseResetDate(fiveHourBucket?.resetTime)
-        let weeklyPct = percentFromFraction(weeklyBucket?.remainingFraction)
+        let weeklyPct = try percentFromFraction(weeklyBucket?.remainingFraction)
         let weeklyReset = parseResetDate(weeklyBucket?.resetTime)
 
         guard shortPct != nil || weeklyPct != nil else {
@@ -233,6 +294,7 @@ enum GeminiQuotaReader {
             weeklyResetAt: weeklyReset,
             weeklyLabel: weeklyPct != nil ? L10n.t("周", "Wk") : nil,
             source: source,
+            weeklySource: weeklyPct != nil ? source : nil,
             updatedAt: now,
             usageURL: usagePage
         )
@@ -240,9 +302,14 @@ enum GeminiQuotaReader {
 
     // MARK: - Helpers
 
-    private static func percentFromFraction(_ fraction: Double?) -> Int? {
-        guard let fraction, fraction.isFinite else { return nil }
-        return max(0, min(100, Int((fraction * 100.0).rounded())))
+    /// Validates fraction in `Double` space (`0.0...1.0`) BEFORE converting to `Int` so out-of-range
+    /// values (such as `1e30` or `-0.5`) can never trap the host process.
+    private static func percentFromFraction(_ fraction: Double?) throws -> Int? {
+        guard let fraction else { return nil }
+        guard fraction.isFinite, fraction >= 0.0, fraction <= 1.0 else {
+            throw ReadError.invalidOutput
+        }
+        return Int((fraction * 100.0).rounded())
     }
 
     private static func parseResetDate(_ raw: String?) -> Date? {
@@ -259,6 +326,11 @@ enum GeminiQuotaReader {
             return nil
         }
         return date
+    }
+
+    private static func tailSlice(of data: Data, maxBytes: Int = 4096) -> Data {
+        guard data.count > maxBytes else { return data }
+        return data.suffix(maxBytes)
     }
 
     private static func containsAuthPrompt(_ data: Data) -> Bool {

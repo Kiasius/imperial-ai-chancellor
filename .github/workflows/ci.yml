@@ -18,19 +18,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Print Swift toolchain version
-        run: swift --version
+      - name: Print toolchain and SDK versions
+        run: |
+          swift --version
+          xcodebuild -version || true
+          xcrun --show-sdk-version || true
 
       - name: Build
         run: swift build
 
       - name: Run unit tests
-        run: swift test
+        run: ./scripts/run-tests.sh
 
       - name: Validate scripts and JSON configs
         run: |
           bash -n scripts/build-app.sh
           bash -n scripts/package-release.sh
           bash -n scripts/run-tests.sh
+          bash -n scripts/setup-signing-cert.sh
           python3 -m json.tool config/providers.json > /dev/null
           python3 -m json.tool config/usage.example.json > /dev/null

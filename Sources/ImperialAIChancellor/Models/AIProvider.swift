@@ -133,13 +133,15 @@ struct AIProvider: Codable, Identifiable, Equatable, Sendable {
         return bundleId
     }
 
-    func matches(runningApp: NSRunningApplication) -> Bool {
+    /// Exact-identity match: primary bundle ID, configured `appPath`, or resolved bundle URL
+    /// (excludes `alternateBundleIds` so two installed variants never steal each other's tab).
+    func matchesExact(runningApp: NSRunningApplication) -> Bool {
         guard kind == .nativeApp else { return false }
-        if let bid = runningApp.bundleIdentifier, allBundleIds.contains(bid) {
-            return true
-        }
         if let appPath,
            runningApp.bundleURL?.standardizedFileURL == URL(fileURLWithPath: appPath).standardizedFileURL {
+            return true
+        }
+        if let bundleId, !bundleId.isEmpty, runningApp.bundleIdentifier == bundleId {
             return true
         }
         if let resolved = resolvedAppURL,
@@ -147,6 +149,19 @@ struct AIProvider: Codable, Identifiable, Equatable, Sendable {
             return true
         }
         return false
+    }
+
+    /// Fallback match against `alternateBundleIds` (used only when no enabled tab claimed the app via exact match).
+    func matchesAlternate(runningApp: NSRunningApplication) -> Bool {
+        guard kind == .nativeApp, let alternateBundleIds, !alternateBundleIds.isEmpty,
+              let bid = runningApp.bundleIdentifier else {
+            return false
+        }
+        return alternateBundleIds.contains(bid)
+    }
+
+    func matches(runningApp: NSRunningApplication) -> Bool {
+        matchesExact(runningApp: runningApp) || matchesAlternate(runningApp: runningApp)
     }
 
     var isInstalled: Bool {
@@ -205,12 +220,18 @@ struct ChancellorConfig: Codable, Equatable, Sendable {
     )
 }
 
+enum ConfigLoadResult {
+    case loaded(ChancellorConfig)
+    case missingFile
+    case failed(Error)
+}
+
 @MainActor
 final class ConfigStore {
     let configURL: URL
 
-    init() {
-        self.configURL = Self.resolveConfigURL()
+    init(configURL: URL? = nil) {
+        self.configURL = configURL ?? Self.resolveConfigURL()
     }
 
     static func resolveConfigURL() -> URL {
@@ -240,26 +261,44 @@ final class ConfigStore {
         return appSupport.appendingPathComponent("providers.json")
     }
 
-    func load() -> ChancellorConfig {
-        guard let data = try? Data(contentsOf: configURL) else {
-            let discovered = ProviderDiscovery.buildInitialConfig()
-            save(discovered)
-            return discovered
+    /// Distinguishes missing file from read/decode errors so corrupt edits are never overwritten.
+    func loadResult() -> ConfigLoadResult {
+        do {
+            let data = try Data(contentsOf: configURL)
+            let decoded = try JSONDecoder().decode(ChancellorConfig.self, from: data)
+            return .loaded(decoded)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .missingFile
+        } catch {
+            if !FileManager.default.fileExists(atPath: configURL.path) {
+                return .missingFile
+            }
+            return .failed(error)
         }
-        let decoder = JSONDecoder()
-        if let decoded = try? decoder.decode(ChancellorConfig.self, from: data) {
-            return decoded
-        }
-        return ProviderDiscovery.buildInitialConfig()
     }
 
-    func save(_ config: ChancellorConfig) {
+    /// Loads config or initializes a fresh auto-discovered config ONLY when the file does not exist yet.
+    /// Never overwrites an existing unreadable or syntactically invalid file.
+    func loadOrInitialize() -> (config: ChancellorConfig, error: Error?) {
+        switch loadResult() {
+        case let .loaded(decoded):
+            return (decoded, nil)
+        case .missingFile:
+            let discovered = ProviderDiscovery.buildInitialConfig()
+            try? save(discovered)
+            return (discovered, nil)
+        case let .failed(error):
+            return (ProviderDiscovery.buildInitialConfig(), error)
+        }
+    }
+
+    func save(_ config: ChancellorConfig) throws {
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(config) else { return }
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(config)
         let dir = configURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: configURL, options: .atomic)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try data.write(to: configURL, options: .atomic)
     }
 }
 

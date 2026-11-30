@@ -2,6 +2,27 @@
 
 All notable changes to Imperial AI Chancellor are documented in this file.
 
+## v0.6.0 — 2026-11-30
+
+### Fixed
+- **Configuration loss protection (`Models/AIProvider.swift`, `Core/WindowOrchestrator.swift`)**: `ConfigStore` now separates missing files from read/decode errors and propagates write errors. Syntax errors in `providers.json` no longer trigger fallback overwrites during menu toggles or tab edits.
+- **Same-second manual quota protection (`Core/WindowOrchestrator.swift`)**: Background Codex and Antigravity CLI syncs now compare against an exact pre-request baseline snapshot instead of whole-second timestamps, preventing same-second manual edits or external script updates from being overwritten.
+- **Manual hide persistence (`Core/WindowOrchestrator.swift`)**: Pressing `⌃⌥Space` to hide the tab bar while an AI app is active now keeps it hidden until you summon it again, select a tab, or switch apps/Spaces.
+- **Dual-variant app separation (`Core/ProviderDiscovery.swift`, `Core/WindowOrchestrator.swift`)**: Side-by-side installs of sibling apps (such as ChatGPT and Codex) keep distinct primary identities, and foreground/running-app lookup uses two-pass matching (exact path / primary Bundle ID first, alternate Bundle IDs only as fallback).
+- **Out-of-range Gemini fraction guard (`Core/GeminiQuotaReader.swift`)**: Validates `remaining_fraction` in `0.0...1.0` as `Double` before converting to `Int`, preventing malformed values from trapping the process.
+- **Strict Claude date parsing (`Core/QuotaInspector.swift`)**: Non-leap-year `Feb 29` and invalid month/day strings return `nil` instead of rolling over to `Mar 1` or falling through to the same-day clock branch.
+- **Manual short-window edit semantics (`Models/UsageQuota.swift`)**: Editing only the 5-hour quota manually now preserves the weekly window's live-CLI source (`weeklySource`) so expired weekly CLI quotas still display `Syncing` instead of a false `100%`.
+- **Context-aware `⌘1`–`⌘9` when pinned (`Core/WindowOrchestrator.swift`)**: `⌘1`–`⌘9` now binds strictly when a managed AI app or WebView is frontmost (unless Global `⌘1`–`⌘9` is explicitly enabled), so pinning the tab bar no longer hijacks browser or editor tab shortcuts.
+- **Window switching, Spaces, fullscreen, and multi-monitor dragging (`Core/WindowOrchestrator.swift`, `Core/AccessibilityHelper.swift`)**: Re-verifies target provider, frontmost app, and Stage Manager state across async launch/switch delays; matches WebView by exact `windowNumber` and native windows against on-screen `CGWindowList` frames; hides cleanly instead of overlapping native fullscreen or unclampable windows; selects target display from candidate rect before clamping vertical drags.
+- **WebView lifecycle and URL validation (`UI/WebProviderWindow.swift`, `UI/AddProviderSheet.swift`)**: Tears down cached `WKWebView` instances when tabs are removed, disabled, or change URL; restricts external `target="_blank"` openings to explicit user link clicks on `http`/`https` URLs; rejects empty-host URLs (e.g. `https://`) and generates collision-free tab IDs.
+- **Status hint cancellation race (`Core/WindowOrchestrator.swift`)**: Uses a single cancellable hint timer so an older toast never clears a newer status message.
+
+### Changed
+- **CLI security & robustness (`Core/BundleSecurityVerifier.swift`, `Core/CodexQuotaReader.swift`, `Core/GeminiQuotaReader.swift`)**: Verifies symlink-resolved bundle containment, strict Mach-O code signatures, and Apple Developer Team IDs (`OpenAI` / `Google`) before executing bundled CLIs; switches `agy` to monotonic deadlines, `1 MiB` output caps, tail-window auth checks, exit-status verification, and explicit `--disable-slash-commands=false`; separates Codex JSON-RPC header/error/result decoding and adds cancellation handling on exit or tab removal.
+- **Launch at Login approval state (`Core/LoginItemManager.swift`, `AppMain.swift`)**: Distinguishes `SMAppService.Status.requiresApproval` in the menu bar with a direct shortcut to System Settings -> Login Items.
+- **Lower idle wakeups & background overhead (`Core/WindowOrchestrator.swift`, `UI/TabBarView.swift`)**: Pauses `0.6s` tracking, `30s` clock/CLI, and `2s` Claude UI timers when not needed; reuses one `CGWindowList` snapshot per tick; caches provider CLI capabilities and resolved app paths; deduplicates `@Published` updates; narrows Claude AX traversal with early exit and miss backoff.
+- **Release packaging & testing (`scripts/package-release.sh`, `scripts/build-app.sh`, `Tests/ImperialAIChancellorTests/`)**: Bundles `LICENSE`, `NOTICE`, and `ASSETS_LICENSE.md` inside public release `.app/Contents/Resources/`; validates `VERSION`, uses isolated `mktemp` staging, removes `__MACOSX` zip clutter, and adds optional `NOTARY_PROFILE` notarization hooks; expanded Swift Testing suite to 24 tests across 6 suites.
+
 ## v0.5.0 — 2026-11-30
 
 ### Added

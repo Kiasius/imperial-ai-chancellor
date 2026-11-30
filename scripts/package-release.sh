@@ -5,16 +5,27 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="Imperial AI Chancellor"
 EXECUTABLE_NAME="ImperialAIChancellor"
 BUNDLE_ID="com.imperial.aichancellor"
-VERSION="${VERSION:-0.5.0}"
+VERSION="${VERSION:-0.6.0}"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT_DIR/dist"
 CACHE_DIR="/tmp/imperial-ai-chancellor-release-cache"
+
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+  echo "Error: invalid VERSION '$VERSION' (expected SemVer such as 0.6.0)" >&2
+  exit 1
+fi
 
 mkdir -p "$CACHE_DIR/module-cache" "$CACHE_DIR/tmp" "$CACHE_DIR/swiftpm" "$DIST_DIR"
 export CLANG_MODULE_CACHE_PATH="$CACHE_DIR/module-cache"
 export SWIFTPM_MODULECACHE_OVERRIDE="$CACHE_DIR/module-cache"
 export TMPDIR="$CACHE_DIR/tmp"
 export XDG_CACHE_HOME="$CACHE_DIR/swiftpm"
+
+STAGE_ROOT="$(mktemp -d "$CACHE_DIR/stage-v${VERSION}.XXXXXX")"
+cleanup() {
+  rm -rf "$STAGE_ROOT"
+}
+trap cleanup EXIT
 
 echo "==> Building $EXECUTABLE_NAME v$VERSION ($ARCH, release)..."
 cd "$ROOT_DIR"
@@ -29,13 +40,11 @@ if [[ ! -f "$BIN_PATH" ]]; then
   exit 1
 fi
 
-STAGE_ROOT="$CACHE_DIR/stage-v$VERSION"
 STAGE_BUNDLE="$STAGE_ROOT/$APP_NAME.app"
 STAGE_CONTENTS="$STAGE_BUNDLE/Contents"
 STAGE_MACOS="$STAGE_CONTENTS/MacOS"
 STAGE_RESOURCES="$STAGE_CONTENTS/Resources"
 
-rm -rf "$STAGE_ROOT"
 mkdir -p "$STAGE_MACOS" "$STAGE_RESOURCES"
 
 COPYFILE_DISABLE=1 cp -X "$BIN_PATH" "$STAGE_MACOS/$EXECUTABLE_NAME"
@@ -45,17 +54,22 @@ chmod +x "$STAGE_MACOS/$EXECUTABLE_NAME"
 echo "==> Stripping debug symbols from release binary..."
 strip "$STAGE_MACOS/$EXECUTABLE_NAME"
 
-if [[ -f "$ROOT_DIR/assets/AppIcon.icns" ]]; then
-  COPYFILE_DISABLE=1 cp -X "$ROOT_DIR/assets/AppIcon.icns" "$STAGE_RESOURCES/AppIcon.icns"
-fi
-
-if [[ -f "$ROOT_DIR/assets/BrandLogo.png" ]]; then
-  COPYFILE_DISABLE=1 cp -X "$ROOT_DIR/assets/BrandLogo.png" "$STAGE_RESOURCES/BrandLogo.png"
-fi
+for asset in assets/AppIcon.icns assets/BrandLogo.png; do
+  if [[ -f "$ROOT_DIR/$asset" ]]; then
+    COPYFILE_DISABLE=1 cp -X "$ROOT_DIR/$asset" "$STAGE_RESOURCES/$(basename "$asset")"
+  fi
+done
 
 if [[ -f "$ROOT_DIR/config/usage.example.json" ]]; then
   COPYFILE_DISABLE=1 cp -X "$ROOT_DIR/config/usage.example.json" "$STAGE_RESOURCES/usage.json"
 fi
+
+# Bundle license and brand-asset copyright notices inside standalone public release downloads.
+for legal in LICENSE NOTICE assets/ASSETS_LICENSE.md; do
+  if [[ -f "$ROOT_DIR/$legal" ]]; then
+    COPYFILE_DISABLE=1 cp -X "$ROOT_DIR/$legal" "$STAGE_RESOURCES/$(basename "$legal")"
+  fi
+done
 
 # NOTE: Public release Info.plist intentionally omits ImperialWorkspacePath so zero
 # local machine paths ever leak and first launch auto-discovers each user's installed AI apps.
@@ -97,13 +111,14 @@ cat > "$STAGE_CONTENTS/Info.plist" <<EOF
 EOF
 
 SIGN_ID="${SIGNING_IDENTITY:--}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 xattr -cr "$STAGE_BUNDLE" 2>/dev/null || true
 if [[ "$SIGN_ID" == "-" ]]; then
   echo "==> Ad-hoc signing public release bundle..."
   codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$STAGE_BUNDLE"
 else
   echo "==> Signing public release bundle with identity: $SIGN_ID..."
-  codesign --force --deep --options runtime --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$STAGE_BUNDLE"
+  codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" --identifier "$BUNDLE_ID" "$STAGE_BUNDLE"
 fi
 codesign --verify --deep --strict "$STAGE_BUNDLE"
 
@@ -114,8 +129,18 @@ DMG_PATH="$DIST_DIR/$DMG_NAME"
 
 rm -f "$ZIP_PATH" "$DMG_PATH"
 
+if [[ "$SIGN_ID" != "-" && -n "$NOTARY_PROFILE" ]]; then
+  echo "==> Submitting app bundle for Apple notarization (profile: $NOTARY_PROFILE)..."
+  NOTARY_ZIP="$STAGE_ROOT/notary-submit.zip"
+  ditto -c -k --norsrc --keepParent "$STAGE_BUNDLE" "$NOTARY_ZIP"
+  xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$STAGE_BUNDLE"
+  xcrun stapler validate "$STAGE_BUNDLE"
+fi
+
 echo "==> Creating $ZIP_NAME..."
-ditto -c -k --sequesterRsrc --keepParent "$STAGE_BUNDLE" "$ZIP_PATH"
+xattr -cr "$STAGE_BUNDLE" 2>/dev/null || true
+ditto -c -k --norsrc --keepParent "$STAGE_BUNDLE" "$ZIP_PATH"
 
 echo "==> Creating $DMG_NAME..."
 DMG_STAGE="$STAGE_ROOT/dmg-root"
@@ -128,6 +153,14 @@ hdiutil create \
   -ov \
   -format UDZO \
   "$DMG_PATH" >/dev/null
+
+if [[ "$SIGN_ID" != "-" && -n "$NOTARY_PROFILE" ]]; then
+  echo "==> Signing and notarizing $DMG_NAME..."
+  codesign --force --timestamp --sign "$SIGN_ID" "$DMG_PATH"
+  xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG_PATH"
+  xcrun stapler validate "$DMG_PATH"
+fi
 
 echo "==> Generating SHA256SUMS.txt..."
 (

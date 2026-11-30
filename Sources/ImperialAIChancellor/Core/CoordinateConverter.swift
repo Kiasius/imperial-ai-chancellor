@@ -10,8 +10,15 @@ enum CoordinateConverter {
     }
 
     static func appKitToAX(_ rect: NSRect) -> CGRect {
-        let primaryH = primaryScreenHeight
-        return CGRect(
+        appKitToAX(rect, primaryScreenHeight: primaryScreenHeight)
+    }
+
+    static func axToAppKit(_ rect: CGRect) -> NSRect {
+        axToAppKit(rect, primaryScreenHeight: primaryScreenHeight)
+    }
+
+    nonisolated static func appKitToAX(_ rect: NSRect, primaryScreenHeight primaryH: CGFloat) -> CGRect {
+        CGRect(
             x: rect.origin.x,
             y: primaryH - (rect.origin.y + rect.size.height),
             width: rect.size.width,
@@ -19,9 +26,8 @@ enum CoordinateConverter {
         )
     }
 
-    static func axToAppKit(_ rect: CGRect) -> NSRect {
-        let primaryH = primaryScreenHeight
-        return NSRect(
+    nonisolated static func axToAppKit(_ rect: CGRect, primaryScreenHeight primaryH: CGFloat) -> NSRect {
+        NSRect(
             x: rect.origin.x,
             y: primaryH - (rect.origin.y + rect.size.height),
             width: rect.size.width,

@@ -64,5 +64,5 @@ echo ""
 echo "✅ Local signing identity ready:"
 security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" | grep -F "$CERT_NAME" || true
 echo ""
-echo "Next: run ./scripts/build-app.sh — it will automatically sign with \"$CERT_NAME\""
-echo "so Accessibility permission persists permanently across all future rebuilds!"
+echo "Next: run ./scripts/build-app.sh — it will automatically sign local builds with \"$CERT_NAME\""
+echo "so macOS Accessibility permission typically persists across future local rebuilds using this certificate."

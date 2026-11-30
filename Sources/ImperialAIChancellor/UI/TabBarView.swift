@@ -153,6 +153,9 @@ struct ProviderTabItemView: View {
     let index: Int
     let isActive: Bool
     let isRunning: Bool
+    let supportsCodex: Bool
+    let supportsGemini: Bool
+    let resolvedAppPath: String?
     let quota: ProviderQuota
     let now: Date
     let onSelect: () -> Void
@@ -166,7 +169,7 @@ struct ProviderTabItemView: View {
     }
 
     private var canReadQuota: Bool {
-        GeminiQuotaReader.supports(provider) || provider.id == "claude" || CodexQuotaReader.supports(provider)
+        supportsGemini || provider.id == "claude" || supportsCodex
     }
 
     private var quotaTooltip: String {
@@ -192,9 +195,9 @@ struct ProviderTabItemView: View {
         } else if let weekly = quota.weeklySegmentText(now: now) {
             parts.append(weekly)
         }
-        if parts.isEmpty, !CodexQuotaReader.supports(provider), !GeminiQuotaReader.supports(provider) {
+        if parts.isEmpty, !supportsCodex, !supportsGemini {
             return L10n.t(
-                "打开 Claude 的 Settings → Usage 页面 1 秒自动同步，或点击手动校准",
+                "打开 Claude 的 Settings → Usage 页面可自动同步，或点击打开面板手动校准",
                 "Open Claude Settings → Usage for automatic sync, or click to calibrate manually"
             )
         }
@@ -205,12 +208,12 @@ struct ProviderTabItemView: View {
             let formatted = updatedAt.formatted(date: .abbreviated, time: .shortened)
             parts.append(L10n.t("Antigravity CLI 同步时间：\(formatted)", "Synced via Antigravity CLI: \(formatted)"))
         }
-        if CodexQuotaReader.supports(provider) {
-            parts.append(L10n.t("点击可从 Codex 同步额度", "Click to sync from Codex"))
-        } else if GeminiQuotaReader.supports(provider) {
-            parts.append(L10n.t("点击可从 Antigravity CLI 同步额度", "Click to sync from Antigravity CLI"))
+        if supportsCodex {
+            parts.append(L10n.t("点击打开额度面板，可从 Codex 手动同步", "Click to open quota panel and sync from Codex"))
+        } else if supportsGemini {
+            parts.append(L10n.t("点击打开额度面板，可从 Antigravity CLI 手动同步", "Click to open quota panel and sync from Antigravity CLI"))
         } else {
-            parts.append(L10n.t("点击可校准", "Click to calibrate"))
+            parts.append(L10n.t("点击打开额度校准面板", "Click to open quota calibration panel"))
         }
         return parts.joined(separator: "\n")
     }
@@ -323,8 +326,8 @@ struct ProviderTabItemView: View {
 
     @ViewBuilder
     private var providerIcon: some View {
-        if provider.kind == .nativeApp, let appURL = provider.resolvedAppURL {
-            Image(nsImage: BrandAssets.appIcon(forPath: appURL.path))
+        if provider.kind == .nativeApp, let appPath = resolvedAppPath {
+            Image(nsImage: BrandAssets.appIcon(forPath: appPath))
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
@@ -389,6 +392,9 @@ struct TabBarView: View {
                             index: idx,
                             isActive: orchestrator.activeProviderId == provider.id,
                             isRunning: orchestrator.isProviderRunning(provider),
+                            supportsCodex: orchestrator.supportsCodexQuota(for: provider.id),
+                            supportsGemini: orchestrator.supportsGeminiQuota(for: provider.id),
+                            resolvedAppPath: orchestrator.cachedAppPath(for: provider.id),
                             quota: orchestrator.quota(for: provider.id),
                             now: orchestrator.clockTick,
                             onSelect: { orchestrator.switchTo(provider: provider) },
@@ -430,7 +436,7 @@ struct TabBarView: View {
                     }
                     .buttonStyle(.plain)
                     .help(L10n.t(
-                        "点击自动清除旧版本失效签名记录并打开辅助功能设置，勾选一次即可永久防遮挡",
+                        "点击清除旧签名记录并打开辅助功能设置，勾选一次即可启用防遮挡与自动对齐",
                         "Reset stale Accessibility entry and open System Settings so windows align cleanly below the bar"
                     ))
                 }

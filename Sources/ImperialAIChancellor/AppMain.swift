@@ -79,6 +79,7 @@ final class ImperialAIChancellorApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        orchestrator?.shutdown()
         hotkeyManager?.unregisterAll()
     }
 
@@ -109,6 +110,7 @@ final class ImperialAIChancellorApp: NSObject, NSApplicationDelegate {
 
     @objc private func rebuildMenu() {
         guard let orchestrator else { return }
+        statusItem?.button?.toolTip = L10n.t("Imperial AI Chancellor — 多 AI 统一标签中枢", "Imperial AI Chancellor — Unified AI Tab Bar")
         let menu = NSMenu()
         menu.delegate = self
 
@@ -239,13 +241,27 @@ final class ImperialAIChancellorApp: NSObject, NSApplicationDelegate {
         globalCmdItem.state = orchestrator.config.settings.globalCommandShortcuts ? .on : .off
         menu.addItem(globalCmdItem)
 
+        let loginStatus = LoginItemManager.status
+        let loginTitle: String = {
+            if loginStatus == .requiresApproval {
+                return L10n.t("登录时自动启动（需在系统设置批准…）", "Launch at Login (Approve in Settings…)")
+            }
+            return L10n.t("登录时自动启动", "Launch at Login")
+        }()
         let loginItem = NSMenuItem(
-            title: L10n.t("登录时自动启动", "Launch at Login"),
+            title: loginTitle,
             action: #selector(toggleLaunchAtLogin),
             keyEquivalent: ""
         )
         loginItem.target = self
-        loginItem.state = LoginItemManager.isEnabled ? .on : .off
+        switch loginStatus {
+        case .enabled:
+            loginItem.state = .on
+        case .requiresApproval:
+            loginItem.state = .mixed
+        default:
+            loginItem.state = .off
+        }
         menu.addItem(loginItem)
 
         menu.addItem(.separator())

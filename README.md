@@ -20,7 +20,7 @@
   <a href="https://github.com/Kiasius/imperial-ai-chancellor/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Kiasius/imperial-ai-chancellor/ci.yml?branch=main&style=flat-square&label=CI" /></a>
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B%20(Liquid%20Glass%20on%2026%2B)-111111?style=flat-square&logo=apple&logoColor=white" />
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white" />
-  <img alt="Memory" src="https://img.shields.io/badge/Memory-~27%20MB-28CD72?style=flat-square" />
+  <img alt="Memory" src="https://img.shields.io/badge/Memory-~27--38%20MB-28CD72?style=flat-square" />
   <img alt="Idle CPU" src="https://img.shields.io/badge/Idle%20CPU-0.0%25-28CD72?style=flat-square" />
   <img alt="MIT License" src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" />
 </p>
@@ -44,7 +44,7 @@ Most multi-AI desktop tools wrap web versions inside Electron. Doing that gives 
 | Automatic unified window alignment | Built into one window | No | Yes (Dock to tab bar) |
 | Live 5h & weekly quota rings | No | Menu bar only | Inline on each tab |
 | API keys or cookie scraping | Often required | Sometimes | None (local official CLIs) |
-| Typical memory / idle CPU | 500 MB - 1.5 GB | 40 - 80 MB | ~27 MB / 0.0% idle |
+| Typical memory / idle CPU | 500 MB - 1.5 GB | 40 - 80 MB | ~27 MB cold, ~35-38 MB steady / 0.0% idle |
 
 ---
 
@@ -61,16 +61,16 @@ When you run ChatGPT, Gemini, and Claude side by side on macOS, each app opens w
 
 ## Features
 
-- **Liquid Glass tab bar (Clear / Regular)**: Uses native `NSGlassEffectView` on macOS 26+ (falling back to translucent `NSVisualEffectView` on macOS 14-15), with a menu bar switch between Clear Liquid Glass and higher-contrast Regular Glass for dark or busy wallpapers.
+- **Liquid Glass tab bar (Clear / Regular)**: Uses native `NSGlassEffectView` when built with the macOS 26+ SDK and running on macOS 26+ (falling back to translucent `NSVisualEffectView` on macOS 14-15 or Xcode 16 SDK builds), with a menu bar switch between Clear Liquid Glass and higher-contrast Regular Glass for dark or busy wallpapers.
 - **Space-aware auto-hide**: Listens to macOS Space switches and checks on-screen windows on the current desktop. The tab bar hides automatically when you swipe to another desktop, enter a fullscreen app, or switch to an unrelated app, and returns when you focus an AI app again (or press the pin icon to keep it visible).
 - **Live dual-ring quota and reset countdowns**:
   - Each ring shows remaining percentage inside the circle with the 5-hour and weekly reset countdowns beside it (`4h34m`, `3d20h`, etc.).
-  - **ChatGPT (Codex)**: Background sync via the official `codex` CLI bundled inside `ChatGPT.app` (zero model tokens).
-  - **Gemini (Antigravity)**: Background sync via the official `agy --print /usage --output-format json` CLI bundled inside `Gemini.app` (zero model tokens).
+  - **ChatGPT (Codex)**: Background sync via the official signed `codex` binary bundled inside `ChatGPT.app` (verified against OpenAI's Apple Developer Team ID before execution; zero model tokens).
+  - **Gemini (Antigravity)**: Background sync via the official signed `agy` CLI (`--disable-slash-commands=false --print /usage --output-format json`) bundled inside `Gemini.app` (verified against Google's Apple Developer Team ID before execution; zero model tokens when handled as the built-in `/usage` slash command).
   - **Claude and other apps**: Supports manual calibration, optional Accessibility reading of Claude's `Settings -> Usage` view, and hot-reloaded `config/usage.json` for external scripts or CLIs.
-- **Context-aware `⌘1`-`⌘9` shortcuts**: Binds `⌘1` through `⌘9` only while your AI workspace or tab bar is active, releasing them automatically in Safari, Chrome, Finder, and editors (global mode is available as a menu option). `⌃⌥Space` toggles the tab bar from anywhere.
-- **Automatic app discovery & Launch at Login**: On first launch, scans `/Applications` and `~/Applications` for installed AI apps, supporting both `com.openai.chat` and `com.openai.codex`, Gemini / Antigravity, Claude, Perplexity, Poe, and Grok. Additional native `.app` bundles or web slots can be added via `+`. Supports native macOS Launch at Login (`SMAppService`) and automatically matches English or Simplified Chinese to your system language.
-- **Small footprint**: Written in pure Swift with no third-party dependencies and no Xcode project required. Measured at ~27.3 MB physical memory footprint and 0.0% idle CPU.
+- **Context-aware `⌘1`-`⌘9` and global `⌃⌥1`-`⌃⌥9` shortcuts**: `⌘1` through `⌘9` are bound only while a managed AI app or WebView is frontmost (even if the tab bar is pinned), releasing automatically in Safari, Chrome, Finder, and editors (global `⌘1`-`⌘9` is available as an opt-in menu toggle). `⌃⌥1`-`⌃⌥9` switch tabs globally at any time, and `⌃⌥Space` toggles the tab bar on/off without auto-reappearing in the same app context.
+- **Automatic app discovery & Launch at Login**: On first launch, scans `/Applications` and `~/Applications` for installed AI apps, supporting side-by-side installs of standard ChatGPT (`com.openai.chat`) and Codex (`com.openai.codex`), Gemini / Antigravity, Claude, Perplexity, Poe, and Grok. Additional native `.app` bundles or web slots can be added via `+`. Supports native macOS Launch at Login (`SMAppService`, including System Settings approval guidance) and automatically matches English or Simplified Chinese to your system language.
+- **Small footprint**: Written in pure Swift with no third-party dependencies and no Xcode project required. Measured on Apple Silicon macOS with Liquid Glass and background CLI sync enabled at ~27 MB cold start, ~35-38 MB steady state (`0` memory leaks), and `0.0%` idle CPU (`0` idle wakeups/s).
 
 ---
 
@@ -109,16 +109,16 @@ open "build/Imperial AI Chancellor.app"
   ```bash
   "/Applications/Gemini.app/Contents/Helpers/agy" acp --login
   ```
-  Quotas refresh quietly in the background every 3 minutes while the tab bar is visible, or immediately when you click a ring.
+  Quotas refresh quietly in the background every 3 minutes while the tab bar is visible. To sync on demand, click a quota ring to open the calibration panel, then click the Sync button.
 
 ---
 
 ## Privacy, Security & Disclaimers
 
-- **Local only**: No analytics, telemetry, or external backend servers.
-- **No keylogging or content capture**: Never records keystrokes, clipboard contents, screenshots, or chat text. Idle detection only checks elapsed time since the last mouse/keyboard event (`CGEventSource.secondsSinceLastEventType`) to pause background checks while you read.
-- **No injection or credential access**: Never modifies third-party `.app` bundles and never reads third-party Keychain items or browser cookies.
-- **Accessibility permission**: Used solely to align and resize your managed AI windows beneath the tab bar, the same macOS API used by window managers like Rectangle and Magnet.
+- **No telemetry or backend servers**: Imperial AI Chancellor has no analytics or external servers of its own. When quota sync is active, the official local vendor CLIs (`codex`, `agy`) contact their respective vendor services using your existing local sign-in.
+- **Signature verification before CLI execution**: Before running bundled vendor CLIs, the app verifies symlink-resolved containment inside the `.app` bundle, Mach-O code signatures, and Apple Developer Team IDs (`OpenAI` / `Google`).
+- **No keylogging, cookie access, or data collection**: Never records keystrokes, clipboard contents, screenshots, or chat history, never modifies third-party `.app` bundles, and never reads third-party Keychain items or browser cookies. Idle gating uses `CGEventSource.secondsSinceLastEventType` only to check seconds elapsed since the last mouse/keyboard event.
+- **Accessibility permission scope**: Used to align and resize managed AI windows beneath the tab bar (the same macOS API used by Rectangle and Magnet) and, optionally when Claude Desktop is frontmost, to inspect short UI labels (`<= 56` chars, skipping editable text inputs) in memory only to detect Claude's `Settings -> Usage` view. See [SECURITY.md](./SECURITY.md).
 - **Trademarks & non-affiliation**: Independent open-source project, not affiliated with or endorsed by OpenAI, Google, Anthropic, Perplexity, Quora/Poe, xAI, or Apple. No third-party icons are distributed in this repo; app icons are loaded locally at runtime. CLI quota sync runs official local binaries on the user's behalf and depends on each vendor's CLI behavior and terms. See [NOTICE](./NOTICE).
 
 ---

@@ -334,14 +334,22 @@ enum QuotaInspector {
     }
 
     /// Top-to-bottom DFS collecting short standalone UI labels (`<= 56` chars) while skipping
-    /// editable chat input fields and long prose paragraphs.
+    /// editable chat input fields and long prose paragraphs, stopping early as soon as both
+    /// Claude usage sections are parsed or once it's clear the window isn't on the Settings -> Usage screen.
     private static func collectForwardShortLabels(
         from root: AXUIElement,
         maxNodes: Int,
-        maxDepth: Int
+        maxDepth: Int,
+        now: Date = Date()
     ) -> [String] {
+        let contextMarkers: Set<String> = [
+            "plan usage limits", "current session", "weekly limits", "all models",
+            "计划使用限额", "方案使用限额", "使用限额", "使用量限额", "当前会话", "每周限额", "每週限額", "所有模型",
+            "settings", "设置", "設定", "usage", "用量", "使用量"
+        ]
         var labels: [String] = []
         var visited = 0
+        var sawSettingsOrUsageMarker = false
         var stack: [(AXUIElement, Int)] = [(root, 0)]
 
         while let (el, depth) = stack.popLast(), visited < maxNodes {
@@ -362,9 +370,26 @@ enum QuotaInspector {
                     if !trimmed.isEmpty && trimmed.count <= 56 {
                         if labels.last != trimmed {
                             labels.append(trimmed)
+                            if !sawSettingsOrUsageMarker && contextMarkers.contains(trimmed.lowercased()) {
+                                sawSettingsOrUsageMarker = true
+                            }
                         }
                         break
                     }
+                }
+            }
+
+            // If we've traversed 450 nodes with zero Settings/Usage indicators, bail out early
+            // rather than walking deep into an ordinary chat transcript view.
+            if visited >= 450 && !sawSettingsOrUsageMarker {
+                return []
+            }
+
+            // Early exit once both short-window and weekly values are captured.
+            if sawSettingsOrUsageMarker && labels.count >= 8 && (labels.count % 4 == 0) {
+                if let early = parseClaudeUsageLabels(labels, now: now),
+                   early.shortWindowPercent != nil && early.weeklyPercent != nil {
+                    return labels
                 }
             }
 
@@ -379,10 +404,10 @@ enum QuotaInspector {
                 }
             }
         }
-        return labels
+        return sawSettingsOrUsageMarker ? labels : []
     }
 
-    static func parseClaudeUsageLabels(_ rawLabels: [String], now: Date = Date()) -> ParsedQuotaMatch? {
+    static func parseClaudeUsageLabels(_ rawLabels: [String], now: Date = Date(), calendar: Calendar = .current) -> ParsedQuotaMatch? {
         let normalized = rawLabels.map { raw -> String in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard let re = reWhitespace else { return trimmed }
@@ -425,7 +450,7 @@ enum QuotaInspector {
             [weeklyHeaderIdx, allModelsIdx, sessionIdx + 7].compactMap { $0 }.min() ?? (sessionIdx + 7)
         )
         let sessionSlice = Array(normalized[sessionIdx..<sessionEnd])
-        let (sPct, sReset) = extractClaudeRow(from: sessionSlice, now: now, isShortWindow: true)
+        let (sPct, sReset) = extractClaudeRow(from: sessionSlice, now: now, isShortWindow: true, calendar: calendar)
         result.shortWindowPercent = sPct
         result.shortWindowResetAt = sReset
 
@@ -436,7 +461,7 @@ enum QuotaInspector {
             })
             let weeklyEnd = min(normalized.count, min(stopIdx ?? (weeklyStart + 8), weeklyStart + 8))
             let weeklySlice = Array(normalized[weeklyStart..<weeklyEnd])
-            let (wPct, wReset) = extractClaudeRow(from: weeklySlice, now: now, isShortWindow: false)
+            let (wPct, wReset) = extractClaudeRow(from: weeklySlice, now: now, isShortWindow: false, calendar: calendar)
             result.weeklyPercent = wPct
             result.weeklyResetAt = wReset
         }
@@ -444,7 +469,12 @@ enum QuotaInspector {
         return result.hasAnyValue ? result : nil
     }
 
-    private static func extractClaudeRow(from slice: [String], now: Date, isShortWindow: Bool) -> (Int?, Date?) {
+    private static func extractClaudeRow(
+        from slice: [String],
+        now: Date,
+        isShortWindow: Bool,
+        calendar: Calendar
+    ) -> (Int?, Date?) {
         var remainingPercent: Int?
         var resetAt: Date?
 
@@ -452,7 +482,7 @@ enum QuotaInspector {
             if remainingPercent == nil, let pct = matchClaudeRemainingPercent(item) {
                 remainingPercent = pct
             }
-            if resetAt == nil, let dt = parseClaudeResetTime(item, now: now) {
+            if resetAt == nil, let dt = parseClaudeResetTime(item, now: now, calendar: calendar) {
                 if isShortWindow && dt.timeIntervalSince(now) > 24 * 3600 {
                     continue
                 }
@@ -492,7 +522,7 @@ enum QuotaInspector {
     /// 2. Weekday + time: `"resets thu 7:00 pm"`, `"resets thu, 7:00 pm"`, `"resets thu at 19:00"`, `"周四 19:00 重置"`
     /// 3. Month/day + time: `"resets dec 4, 7:00 pm"`, `"resets dec 4 at 7:00 pm"`
     /// 4. Same-day clock: `"resets at 2:30 pm"`, `"resets 14:30"`, `"14:30 重置"`
-    static func parseClaudeResetTime(_ rawText: String, now: Date) -> Date? {
+    static func parseClaudeResetTime(_ rawText: String, now: Date, calendar: Calendar = .current) -> Date? {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isResetLine = text.hasPrefix("resets ") || text.contains("重置") || text.contains("恢复")
         guard isResetLine else { return nil }
@@ -539,7 +569,7 @@ enum QuotaInspector {
                     matchedToken = text.contains(token)
                 }
                 if matchedToken {
-                    return nextDateMatching(weekday: targetWeekday, hour: hour, minute: minute, after: now)
+                    return nextDateMatching(weekday: targetWeekday, hour: hour, minute: minute, after: now, calendar: calendar)
                 }
             }
 
@@ -547,11 +577,13 @@ enum QuotaInspector {
             let ns = text as NSString
             let fullRange = NSRange(location: 0, length: ns.length)
             for (regex, monthNum) in reMonthDayPatterns {
-                if let m = regex.firstMatch(in: text, range: fullRange),
-                   let dayNum = captureInt(m, index: 1, in: ns),
-                   (1...31).contains(dayNum) {
-                    let cal = Calendar.current
-                    let curYear = cal.component(.year, from: now)
+                if let m = regex.firstMatch(in: text, range: fullRange) {
+                    // Explicit month + day matched: never silently roll over invalid calendar dates
+                    // (e.g. Feb 29 in a non-leap year -> Mar 1) and never fall through to same-day clock.
+                    guard let dayNum = captureInt(m, index: 1, in: ns), (1...31).contains(dayNum) else {
+                        return nil
+                    }
+                    let curYear = calendar.component(.year, from: now)
                     for year in [curYear, curYear + 1] {
                         var comps = DateComponents()
                         comps.year = year
@@ -559,21 +591,27 @@ enum QuotaInspector {
                         comps.day = dayNum
                         comps.hour = hour
                         comps.minute = minute
-                        if let d = cal.date(from: comps), d > now {
+                        comps.second = 0
+                        if let d = calendar.date(from: comps),
+                           calendar.component(.year, from: d) == year,
+                           calendar.component(.month, from: d) == monthNum,
+                           calendar.component(.day, from: d) == dayNum,
+                           d > now {
                             return d
                         }
                     }
+                    return nil
                 }
             }
 
             // 5. Same-day / next-day clock time (e.g. "resets at 2:30 pm", "14:30 重置")
-            var comps = Calendar.current.dateComponents([.year, .month, .day], from: now)
+            var comps = calendar.dateComponents([.year, .month, .day], from: now)
             comps.hour = hour
             comps.minute = minute
             comps.second = 0
-            if var candidate = Calendar.current.date(from: comps) {
+            if var candidate = calendar.date(from: comps) {
                 if candidate <= now {
-                    candidate = Calendar.current.date(byAdding: .day, value: 1, to: candidate) ?? candidate
+                    candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
                 }
                 return candidate
             }
@@ -607,13 +645,18 @@ enum QuotaInspector {
         return nil
     }
 
-    private static func nextDateMatching(weekday: Int, hour: Int, minute: Int, after now: Date) -> Date? {
-        let cal = Calendar.current
+    private static func nextDateMatching(
+        weekday: Int,
+        hour: Int,
+        minute: Int,
+        after now: Date,
+        calendar: Calendar
+    ) -> Date? {
         var comps = DateComponents()
         comps.weekday = weekday
         comps.hour = hour
         comps.minute = minute
         comps.second = 0
-        return cal.nextDate(after: now, matching: comps, matchingPolicy: .nextTime)
+        return calendar.nextDate(after: now, matching: comps, matchingPolicy: .nextTime)
     }
 }

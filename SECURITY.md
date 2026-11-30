@@ -4,10 +4,12 @@
 
 Imperial AI Chancellor is a local macOS window-orchestration utility. By design:
 
-- It uses only sanctioned macOS APIs (`NSWorkspace`, `AXUIElement`, `CGWindowList`, Carbon `RegisterEventHotKey`, `SMAppService`) and official bundled local CLIs (`codex`, `agy`).
+- It uses only sanctioned macOS APIs (`NSWorkspace`, `AXUIElement`, `CGWindowList`, Carbon `RegisterEventHotKey`, `SMAppService`, `Security.framework`) and official bundled local CLIs (`codex`, `agy`).
+- Before executing a bundled vendor CLI, it verifies both symlink-resolved containment inside the `.app` bundle and the bundle's macOS code signature / Apple Developer Team ID (`OpenAI` for Codex, `Google` for Gemini).
 - It does **not** inject code into or modify third-party `.app` bundles.
-- It does **not** read, decrypt, or transmit browser cookies, Keychain items, or chat history.
-- It sends **no** telemetry and makes **no** outbound network requests of its own (beyond optional user-configured WebView tabs).
+- It does **not** read, decrypt, or transmit browser cookies, Keychain items, or chat transcripts.
+- **Network behavior**: Imperial AI Chancellor itself sends no telemetry and has no backend server. When quota sync is active, the official vendor CLIs (`codex`, `agy`) contact their respective vendor services using the user's own already-signed-in local session; optional WebView tabs load only the user-configured URLs and only open external links on explicit user clicks for `http`/`https` URLs.
+- **Accessibility scope**: Used to position/resize managed AI windows beneath the tab bar and, optionally when Claude Desktop is frontmost, to inspect short UI labels (`<= 56` chars) while skipping editable text fields (`AXTextArea`/`AXTextField`) to detect Claude's `Settings -> Usage` view. Scanned labels remain strictly in memory and are never logged, saved to disk, or sent over the network.
 
 ## Supported Versions
 

@@ -115,14 +115,13 @@ enum ProviderDiscovery {
                 }
             }
 
+            let hasMultipleVariants = matchedForTemplate.count > 1
             for (offset, item) in matchedForTemplate.enumerated() {
                 let providerId: String
                 let name: String
                 if offset == 0 {
                     providerId = template.id
-                    name = (template.id == "chatgpt" && item.bundleId == "com.openai.codex" && matchedForTemplate.count > 1)
-                        ? item.displayName
-                        : (matchedForTemplate.count > 1 ? item.displayName : template.defaultName)
+                    name = hasMultipleVariants ? item.displayName : template.defaultName
                 } else {
                     let slug = item.displayName
                         .lowercased()
@@ -131,7 +130,11 @@ enum ProviderDiscovery {
                     name = item.displayName
                 }
 
-                let alternates = template.bundleIds.filter { $0 != item.bundleId }
+                // When multiple variants of the same family are installed side-by-side (e.g., ChatGPT + Codex),
+                // keep each tab strictly bound to its own bundle ID/path so they never steal focus or CLI lookups.
+                let alternates: [String] = hasMultipleVariants
+                    ? []
+                    : template.bundleIds.filter { $0 != item.bundleId }
                 found.append(AIProvider(
                     id: providerId,
                     name: name,
@@ -162,18 +165,46 @@ enum ProviderDiscovery {
         )
     }
 
-    /// Merges newly discovered native AI desktop apps into an existing provider list without duplicating.
+    /// Merges newly discovered native AI desktop apps into an existing provider list without duplicating
+    /// or blocking distinct sibling variants via `alternateBundleIds`.
     static func newlyDiscoveredProviders(notIn existing: [AIProvider]) -> [AIProvider] {
-        let existingIds = Set(existing.map(\.id))
-        let existingBundles = Set(existing.flatMap(\.allBundleIds))
-        let existingPaths = Set(existing.compactMap { $0.resolvedAppURL?.standardizedFileURL.path })
+        filterNewCandidates(discoverInstalledProviders(), notIn: existing)
+    }
 
-        return discoverInstalledProviders().filter { candidate in
-            if existingIds.contains(candidate.id) { return false }
-            if let bid = candidate.bundleId, existingBundles.contains(bid) { return false }
-            if let path = candidate.resolvedAppURL?.standardizedFileURL.path, existingPaths.contains(path) { return false }
-            return true
+    static func filterNewCandidates(_ candidates: [AIProvider], notIn existing: [AIProvider]) -> [AIProvider] {
+        var existingIds = Set(existing.map(\.id))
+        let existingPrimaryBundles = Set(existing.compactMap { $0.bundleId }.filter { !$0.isEmpty })
+        let existingPaths = Set(existing.compactMap { $0.appPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? $0.resolvedAppURL?.standardizedFileURL.path })
+
+        var accepted: [AIProvider] = []
+        for var candidate in candidates {
+            if let bid = candidate.bundleId, existingPrimaryBundles.contains(bid) { continue }
+            let candidatePath = candidate.appPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } ?? candidate.resolvedAppURL?.standardizedFileURL.path
+            if let candidatePath, existingPaths.contains(candidatePath) { continue }
+
+            // Strip any alternateBundleIds already owned as a primary bundleId by an existing tab.
+            if let alternates = candidate.alternateBundleIds {
+                let filteredAlternates = alternates.filter { !existingPrimaryBundles.contains($0) }
+                candidate.alternateBundleIds = filteredAlternates.isEmpty ? nil : filteredAlternates
+            }
+
+            // Ensure unique provider ID if another variant already claimed the template's base ID.
+            if existingIds.contains(candidate.id) {
+                let baseSlug = candidate.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                let base = baseSlug.isEmpty ? candidate.id : baseSlug
+                var nextId = base
+                var suffix = 2
+                while existingIds.contains(nextId) {
+                    nextId = "\(base)-\(suffix)"
+                    suffix += 1
+                }
+                candidate.id = nextId
+            }
+
+            existingIds.insert(candidate.id)
+            accepted.append(candidate)
         }
+        return accepted
     }
 
     private static func appDisplayName(at url: URL, fallback: String) -> String {

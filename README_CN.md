@@ -20,7 +20,7 @@
   <a href="https://github.com/Kiasius/imperial-ai-chancellor/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Kiasius/imperial-ai-chancellor/ci.yml?branch=main&style=flat-square&label=CI" /></a>
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B%20(26%2B%20液态玻璃)-111111?style=flat-square&logo=apple&logoColor=white" />
   <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-F05138?style=flat-square&logo=swift&logoColor=white" />
-  <img alt="物理内存" src="https://img.shields.io/badge/物理内存-~27%20MB-28CD72?style=flat-square" />
+  <img alt="物理内存" src="https://img.shields.io/badge/物理内存-~27--38%20MB-28CD72?style=flat-square" />
   <img alt="空闲 CPU" src="https://img.shields.io/badge/空闲%20CPU-0.0%25-28CD72?style=flat-square" />
   <img alt="MIT 协议" src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" />
 </p>
@@ -44,7 +44,7 @@
 | 跨应用自动窗口对齐 | 单窗口内嵌 | 否 | 是（顶贴标签栏、底贴 Dock） |
 | 5h & 周限额实时圆环 | 否 | 仅菜单栏 | 标签内实时显示 |
 | API Key 或抓取 Cookie | 往往需要 | 部分需要 | 不需要（调用官方本地 CLI） |
-| 实测内存 / 空闲 CPU | 500 MB - 1.5 GB | 40 - 80 MB | ~27 MB / 0.0% |
+| 实测内存 / 空闲 CPU | 500 MB - 1.5 GB | 40 - 80 MB | 冷启动 ~27 MB、稳态 ~35-38 MB / 空闲 0.0% |
 
 ---
 
@@ -61,16 +61,16 @@
 
 ## 主要功能
 
-- **液态玻璃材质（清透 / 标准可切换）**：macOS 26+ 使用原生 `NSGlassEffectView`（macOS 14-15 回退到半透明 `NSVisualEffectView`），菜单栏支持在「清透液态玻璃」与更高对比度的「标准磨砂玻璃」之间实时切换，深色或复杂壁纸下文字同样清晰可读。
+- **液态玻璃材质（清透 / 标准可切换）**：使用 macOS 26+ SDK 编译并运行于 macOS 26+ 时启用原生 `NSGlassEffectView`（macOS 14-15 或 Xcode 16 SDK 构建自动回退为半透明 `NSVisualEffectView`），菜单栏支持在「清透液态玻璃」与更高对比度的「标准磨砂玻璃」之间实时切换，深色或复杂壁纸下文字同样清晰可读。
 - **多桌面（Spaces）自动显隐**：监听系统空间切换并检测当前桌面屏幕上的窗口状态。滑到其他桌面、进入全屏视频或切去浏览器/微信时自动隐藏标签栏，切回 AI 所在桌面后自动恢复（点图钉可强制常驻）。
 - **双圆环剩余额度与恢复倒计时**：
   - 环内居中显示剩余百分比，右侧并排显示 5 小时与周限额的恢复倒计时（如 `4h34m`、`3d20h`）。
-  - **ChatGPT（Codex）**：通过 `ChatGPT.app` 自带的官方 `codex` CLI 后台静默同步，不消耗模型 Token。
-  - **Gemini（Antigravity）**：通过 `Gemini.app` 自带的官方 `agy --print /usage --output-format json` 后台静默同步，不消耗模型 Token。
+  - **ChatGPT（Codex）**：通过 `ChatGPT.app` 内经 OpenAI 官方签名的 `codex` 二进制后台静默同步（执行前校验包内路径、Mach-O 签名与开发者 Team ID），不消耗模型 Token。
+  - **Gemini（Antigravity）**：通过 `Gemini.app` 内经 Google 官方签名的 `agy` CLI（`--disable-slash-commands=false --print /usage --output-format json`，执行前校验签名与 Team ID）后台静默同步，命中内建 `/usage` 命令时不消耗模型 Token。
   - **Claude 及其他应用**：支持手动快速校准、可选读取 Claude `Settings -> Usage` 界面文字，以及通过热加载的 `config/usage.json` 接入外部脚本。
-- **上下文感知 `⌘1`-`⌘9` 快捷键**：仅在 AI 工作区或标签栏可见时接管 `⌘1`-`⌘9`，切去 Safari、Chrome、Finder 或编辑器时自动释放，不与原软件快捷键冲突（菜单栏支持切换为全局生效）。随时可用 `⌃⌥Space` 唤出或隐藏标签栏。
-- **自动发现、开机自启与中英文自适应**：首次启动扫描 `/Applications` 与 `~/Applications`，兼容标准版 ChatGPT（`com.openai.chat`）与 Codex（`com.openai.codex`）、Gemini / Antigravity、Claude、Perplexity、Poe、Grok，也支持点击 `+` 添加任意 `.app` 或内置 WebView 槽位；内置原生 `SMAppService` 登录自启动开关，界面随系统语言自动切换简体中文与英文。
-- **轻量纯原生实现**：纯 Swift 编写，零第三方依赖，无需安装 Xcode，实测物理内存约 27.3 MB，空闲 CPU 0.0%。
+- **上下文感知 `⌘1`-`⌘9` 与全局 `⌃⌥1`-`⌃⌥9` 快捷键**：仅在受管 AI 应用或内置 WebView 位于前台时接管 `⌘1`-`⌘9`（即使固定显示标签栏，切去 Safari、Chrome、Finder 或编辑器时也会自动释放；菜单栏可选开启全局模式）。同时提供随时可用的全局快捷键 `⌃⌥1`-`⌃⌥9` 切换标签，以及 `⌃⌥Space` 手动显隐标签栏。
+- **自动发现、开机自启与中英文自适应**：首次启动扫描 `/Applications` 与 `~/Applications`，支持标准版 ChatGPT（`com.openai.chat`）与 Codex（`com.openai.codex`）并存识别，同时支持 Gemini / Antigravity、Claude、Perplexity、Poe、Grok，也支持点击 `+` 添加任意 `.app` 或内置 WebView 槽位；内置原生 `SMAppService` 登录自启动开关（含系统设置待批准引导），界面随系统语言自动切换简体中文与英文。
+- **轻量纯原生实现**：纯 Swift 编写，零第三方依赖，无需安装 Xcode。Apple Silicon macOS 下开启液态玻璃与后台 CLI 同步实测：冷启动物理内存约 27 MB，稳态约 35-38 MB（0 泄漏），静置 CPU 0.0%、空闲唤醒 0 次/秒。
 
 ---
 
@@ -108,16 +108,16 @@ open "build/Imperial AI Chancellor.app"
   ```bash
   "/Applications/Gemini.app/Contents/Helpers/agy" acp --login
   ```
-  登录后标签栏可见期间每 3 分钟静默刷新一次，点击圆环可随时手动立即同步。
+  登录后标签栏可见期间每 3 分钟静默刷新一次；如需立即同步，点击额度圆环打开校准面板再点击同步按钮即可。
 
 ---
 
 ## 隐私、安全与免责声明
 
-- **纯本地运行**：无数据埋点、无遥测上报、无自建远程服务器。
-- **不记录按键与对话**：不采集键盘输入、剪贴板、屏幕画面或聊天内容。闲置降频仅通过 `CGEventSource.secondsSinceLastEventType` 读取距上次键鼠活动的间隔秒数。
-- **不注入、不读取私有凭据**：不修改任何第三方 `.app`，不读取第三方私密钥匙串或浏览器 Cookie。
-- **辅助功能权限用途**：仅用于定位和调整受管 AI 窗口至标签栏下方，与 Rectangle、Magnet 等窗口管理工具使用相同的系统公开 API。
+- **无遥测、无自建服务端**：程序本身不收集任何统计数据，也不连接自建服务器。开启额度同步时，由用户本机已登录的官方 CLI（`codex`、`agy`）按各自厂商协议查询额度。
+- **执行官方 CLI 前校验代码签名**：自动调用厂商 CLI 前会校验符号链接解析后的包内路径、Mach-O 代码签名与 Apple 开发者 Team ID（OpenAI / Google）。
+- **不记录按键、不窃取凭据**：不采集键盘输入、剪贴板、屏幕画面或聊天记录，不修改任何第三方 `.app`，不读取第三方钥匙串或浏览器 Cookie。闲置降频仅通过 `CGEventSource.secondsSinceLastEventType` 读取距上次键鼠活动的间隔秒数。
+- **辅助功能权限范围**：主要用于将受管 AI 窗口对齐到标签栏下方（与 Rectangle、Magnet 使用相同的系统公开 API）；另外在 Claude 位于前台时，可选在内存中检查短 UI 标签（`<= 56` 字符，跳过文本输入框）以识别 `Settings -> Usage` 页面，扫描结果绝不落盘或外传。详见 [SECURITY.md](./SECURITY.md)。
 - **第三方商标与无关联声明**：本项目为独立开源软件，与 OpenAI、Google、Anthropic、Perplexity、Quora/Poe、xAI、Apple 等公司无官方隶属、赞助或背书关系。仓库内不包含任何第三方应用图标（运行时从本机已安装应用读取）。CLI 额度查询仅代表用户本人调用其本机官方 CLI，可用性取决于各厂商接口政策与服务条款，详见 [NOTICE](./NOTICE)。
 
 ---
