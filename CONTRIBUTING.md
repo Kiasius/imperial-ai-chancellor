@@ -28,6 +28,6 @@ Requires macOS 14+ and Apple Command Line Tools (`xcode-select --install`):
 
 ## Packaging a Release
 ```bash
-VERSION=0.6.0 ./scripts/package-release.sh
+VERSION=0.7.0 ./scripts/package-release.sh
 ```
 Generates stripped `.zip`, `.dmg`, and `SHA256SUMS.txt` artifacts in `dist/` (bundling `LICENSE`, `NOTICE`, and `ASSETS_LICENSE.md` inside `Contents/Resources/`). When `SIGNING_IDENTITY` and `NOTARY_PROFILE` are supplied, the script also signs with Hardened Runtime + timestamp, submits to Apple notarization, and staples the ticket automatically.

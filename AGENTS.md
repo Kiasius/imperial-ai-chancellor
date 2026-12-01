@@ -19,6 +19,17 @@ Imperial AI Chancellor is a native macOS SwiftPM utility that orchestrates insta
 - `scripts/package-release.sh` — Builds stripped public `.zip` / `.dmg` release artifacts in `dist/`.
 - `ARCHITECTURE.md` — Technical details on WindowServer, Accessibility coordinates, and Stage Manager handling.
 - `CHANGELOG.md` — Versioned release history.
+- `HANDOFF.md` — Local, gitignored, newest-first log of each AI agent's session (what changed, how it was verified, open follow-ups). This is how ChatGPT/Codex, Gemini/Antigravity and Claude hand work to each other.
+
+### Quota sources (one reader per vendor, all zero model tokens)
+| Tab | Reader | How | `source` value |
+|---|---|---|---|
+| ChatGPT / Codex | `Core/CodexQuotaReader.swift` | Bundled `codex app-server` JSON-RPC `account/rateLimits/read` | `codex_live` |
+| Gemini / Antigravity | `Core/GeminiQuotaReader.swift` | Bundled `agy --print /usage --output-format json` | `agy_cli` |
+| Claude | `Core/ClaudeQuotaReader.swift` | Standalone Claude Code CLI `claude -p /usage --output-format json` (local command, `num_turns: 0`) | `claude_cli` |
+| Claude (fallback) | `Core/QuotaInspector.swift` | Accessibility read of Claude Desktop `Settings -> Usage` | `ax_live` |
+
+Every CLI is checked against its vendor's Apple Team ID before it runs (`Core/BundleSecurityVerifier.swift`). Background refresh runs every 3 min for Codex and Gemini, and every 10 min for Claude, while the tab bar is visible. All three snap to the next reset time.
 
 ## 3. Engineering Invariants
 1. **Stage Manager Safety**:
@@ -36,6 +47,7 @@ Imperial AI Chancellor is a native macOS SwiftPM utility that orchestrates insta
    - Files in `assets/` are excluded from the MIT license (see `NOTICE` and `assets/ASSETS_LICENSE.md`).
 
 ## 4. Verification Workflow
-1. Read `AGENTS.md`, `ARCHITECTURE.md`, and `CHANGELOG.md` before making changes.
-2. Run `./scripts/run-tests.sh` and `./scripts/build-app.sh` (or `swift build`) after code changes and confirm zero errors and warnings.
-3. Update `CHANGELOG.md` for user-visible changes and keep commits focused.
+1. Read `AGENTS.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, and the newest entries at the top of `HANDOFF.md` before making changes. HANDOFF lists other agents' unfinished work and known defects.
+2. Run `./scripts/run-tests.sh` and `./scripts/build-app.sh` (or `swift build`) after code changes and confirm zero errors and warnings. `build-app.sh` must sign with the `Imperial AI Chancellor Local Dev` certificate. Check with `codesign -dv -r - "build/Imperial AI Chancellor.app" 2>&1 | grep "designated =>"`, which must show a certificate-anchored requirement (`certificate root = H"…"` rather than ad-hoc `cdhash`). If a sandboxed shell cannot reach the keychain, the script keeps the previously signed app, so say that the running app was not updated.
+3. Update `CHANGELOG.md` for user-visible changes and keep commits focused. Never add `Co-Authored-By:` or AI attribution trailers to commit messages.
+4. Add an entry to the top of `HANDOFF.md` (below the header): `## YYYY-MM-DD — <title> (<agent name>)`, followed by what changed, how it was verified (tests, build, live check), and what is still open. Do this even when the session only reviewed or investigated, so the next agent can pick up where you left off.

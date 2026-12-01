@@ -59,15 +59,28 @@ enum QuotaInspector {
         return (re, num)
     }
 
-    static func inspectVisibleQuota(for pid: pid_t, providerId: String) -> ParsedQuotaMatch? {
+    /// Which on-screen usage view a provider's app can show. Keyed by bundle ID, not by provider id,
+    /// so a tab added through `+` or renamed in providers.json still gets its scanner (AGENTS.md §3.4).
+    enum UsageSurface: Sendable {
+        case geminiPopover
+        case claudeUsagePage
+    }
+
+    nonisolated static func usageSurface(forBundleId bundleId: String?) -> UsageSurface? {
+        switch bundleId {
+        case GeminiQuotaReader.bundleID: return .geminiPopover
+        case ClaudeQuotaReader.bundleID: return .claudeUsagePage
+        default: return nil
+        }
+    }
+
+    static func inspectVisibleQuota(for pid: pid_t, surface: UsageSurface) -> ParsedQuotaMatch? {
         guard AccessibilityHelper.isTrusted(prompt: false) else { return nil }
-        switch providerId {
-        case "gemini":
+        switch surface {
+        case .geminiPopover:
             return inspectGeminiUsagePopover(for: pid)
-        case "claude":
+        case .claudeUsagePage:
             return inspectClaudeUsagePage(for: pid)
-        default:
-            return nil
         }
     }
 

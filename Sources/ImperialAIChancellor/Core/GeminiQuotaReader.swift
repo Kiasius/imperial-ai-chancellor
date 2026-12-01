@@ -36,6 +36,8 @@ enum GeminiQuotaReader {
         case notSignedIn(cliPath: String)
         case processFailed(Int32)
         case invalidOutput
+        /// The CLI did not answer `/usage` as a local zero-turn command, which would risk spending tokens.
+        case notLocalCommand
         case missingQuota
 
         var errorDescription: String? {
@@ -65,6 +67,11 @@ enum GeminiQuotaReader {
                 )
             case .invalidOutput:
                 return L10n.t("Antigravity CLI 返回格式异常，请稍后重试。", "Unexpected response format from Antigravity CLI. Please try again.")
+            case .notLocalCommand:
+                return L10n.t(
+                    "此版本的 Antigravity CLI 未将 /usage 作为本地命令处理，为避免消耗额度已暂停自动同步。",
+                    "This Antigravity CLI version did not handle /usage as a local command. Auto-sync has been paused to avoid further quota use."
+                )
             case .missingQuota:
                 return L10n.t("当前 Antigravity 账户未返回 Gemini 额度分组。", "No Gemini quota group was returned for this Antigravity account.")
             }
@@ -73,7 +80,13 @@ enum GeminiQuotaReader {
 
     private struct Envelope: Decodable {
         let status: String?
+        let numTurns: Int?
         let command: CommandPayload?
+
+        enum CodingKeys: String, CodingKey {
+            case status, command
+            case numTurns = "num_turns"
+        }
     }
 
     private struct CommandPayload: Decodable {
@@ -104,17 +117,60 @@ enum GeminiQuotaReader {
         }
     }
 
+    /// Empty private working directory so `agy` never loads workspace rules, hooks or MCP servers during quota probes.
+    static var probeDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ImperialAIChancellor", isDirectory: true)
+            .appendingPathComponent("gemini-usage-probe", isDirectory: true)
+    }
+
+    private static func ensureProbeDirectory() throws -> URL {
+        let dir = probeDirectory
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return dir
+    }
+
+    private static func minimalEnvironment() -> [String: String] {
+        let inherited = ProcessInfo.processInfo.environment
+        var env = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        let passthrough = [
+            "HOME", "USER", "LOGNAME", "TMPDIR", "LANG",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+            "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"
+        ]
+        for key in passthrough {
+            if let value = inherited[key] { env[key] = value }
+        }
+        return env
+    }
+
     static func read(executable: URL, appURL: URL? = nil, timeout: TimeInterval = 18) throws -> ProviderQuota {
         if Task.isCancelled { throw ReadError.cancelled }
 
+        let executableToRun: URL
         if let appURL {
-            guard BundleSecurityVerifier.verifyVendorBundle(
+            guard let verified = BundleSecurityVerifier.verifiedVendorBundleExecutable(
                 appURL: appURL,
                 containing: executable,
                 expectedTeamID: expectedTeamID
             ) else {
                 throw ReadError.untrustedBundle
             }
+            executableToRun = verified
+        } else {
+            executableToRun = executable
+        }
+
+        // Never fall back to the app's own cwd: in a repo checkout `agy` would load workspace rules and MCP servers.
+        let workDir: URL
+        do {
+            workDir = try ensureProbeDirectory()
+        } catch {
+            throw ReadError.launch
         }
 
         let cliPath = executable.path.isEmpty ? defaultCLIPath : executable.path
@@ -122,13 +178,15 @@ enum GeminiQuotaReader {
         let stderrPipe = Pipe()
 
         let process = Process()
-        process.executableURL = executable
+        process.executableURL = executableToRun
         process.arguments = [
             "--disable-slash-commands=false",
             "--print", "/usage",
             "--output-format", "json",
             "--print-timeout", "14s"
         ]
+        process.currentDirectoryURL = workDir
+        process.environment = minimalEnvironment()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
@@ -222,11 +280,13 @@ enum GeminiQuotaReader {
             throw ReadError.notSignedIn(cliPath: cliPath)
         }
 
+        let parsed = Result { try parseUsageJSON(outData) }
+        if case let .failure(error as ReadError) = parsed, error == .notLocalCommand { throw error }
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
             throw ReadError.processFailed(process.terminationStatus)
         }
 
-        return try parseUsageJSON(outData)
+        return try parsed.get()
     }
 
     static func parseUsageJSON(_ data: Data, now: Date = Date()) throws -> ProviderQuota {
@@ -247,12 +307,22 @@ enum GeminiQuotaReader {
             throw ReadError.invalidOutput
         }
 
-        if let cmdName = envelope.command?.name?.lowercased(), !cmdName.isEmpty,
-           cmdName != "usage" && cmdName != "/usage" {
+        // Guard against any future CLI change where `/usage` triggers a real LLM turn instead of a local command.
+        if let turns = envelope.numTurns, turns != 0 {
+            throw ReadError.notLocalCommand
+        }
+        if let status = envelope.status, status != "SUCCESS" {
             throw ReadError.invalidOutput
         }
-
-        guard let groups = envelope.command?.data?.groups, !groups.isEmpty else {
+        guard envelope.status != nil || envelope.command != nil || envelope.numTurns != nil else {
+            throw ReadError.invalidOutput
+        }
+        guard let command = envelope.command,
+              let commandName = command.name?.lowercased(),
+              commandName == "usage" || commandName == "/usage" else {
+            throw ReadError.notLocalCommand
+        }
+        guard let groups = command.data?.groups, !groups.isEmpty else {
             throw ReadError.missingQuota
         }
 
@@ -312,16 +382,11 @@ enum GeminiQuotaReader {
         return Int((fraction * 100.0).rounded())
     }
 
+    private static let isoFormatterCache = ISO8601FormatterCache()
+
     private static func parseResetDate(_ raw: String?) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var parsed = iso.date(from: raw)
-        if parsed == nil {
-            iso.formatOptions = [.withInternetDateTime]
-            parsed = iso.date(from: raw)
-        }
-        guard let date = parsed, date.timeIntervalSince1970 > 60 else {
+        guard let date = isoFormatterCache.parse(raw), date.timeIntervalSince1970 > 60 else {
             // Treat 1970-01-01T00:00:00Z (unused 100% bucket) as no active reset timer
             return nil
         }
@@ -334,9 +399,33 @@ enum GeminiQuotaReader {
     }
 
     private static func containsAuthPrompt(_ data: Data) -> Bool {
-        guard !data.isEmpty, let str = String(data: data, encoding: .utf8)?.lowercased() else { return false }
+        guard !data.isEmpty else { return false }
+        let str = String(decoding: data, as: UTF8.self).lowercased()
         return str.contains("authentication required")
             || str.contains("please sign in")
             || str.contains("accounts.google.com/o/oauth2")
+    }
+}
+
+/// Lock-protected reusable ISO-8601 parsers (avoids allocating `ISO8601DateFormatter` on every bucket).
+private final class ISO8601FormatterCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let withFractional: ISO8601DateFormatter
+    private let wholeSeconds: ISO8601DateFormatter
+
+    init() {
+        let frac = ISO8601DateFormatter()
+        frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.withFractional = frac
+
+        let whole = ISO8601DateFormatter()
+        whole.formatOptions = [.withInternetDateTime]
+        self.wholeSeconds = whole
+    }
+
+    func parse(_ raw: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return withFractional.date(from: raw) ?? wholeSeconds.date(from: raw)
     }
 }

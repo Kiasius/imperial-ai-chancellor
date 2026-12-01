@@ -31,6 +31,7 @@ final class WindowOrchestrator: ObservableObject {
     private var codexSupportedIds: Set<String> = []
     private var geminiSupportedIds: Set<String> = []
     private var claudeSupportedIds: Set<String> = []
+    private var usageSurfaces: [String: QuotaInspector.UsageSurface] = [:]
     private var cachedResolvedAppPaths: [String: String] = [:]
 
     private var isWebWindowVisible: Bool {
@@ -83,6 +84,7 @@ final class WindowOrchestrator: ObservableObject {
     private var nextGeminiQuotaRefreshAt: Date = .distantPast
     private var claudeQuotaRequest: (providerID: String, task: Task<(ProviderQuota?, String), Never>)?
     private var nextClaudeQuotaRefreshAt: Date = .distantPast
+    private static let claudePassiveRefreshInterval: TimeInterval = 600
     private var switchTask: Task<Void, Never>?
     private var clearHintTask: Task<Void, Never>?
     private var tabSwitchRequestID = UUID()
@@ -211,6 +213,20 @@ final class WindowOrchestrator: ObservableObject {
         (currentOnDisk ?? ProviderQuota()) == (baseline ?? ProviderQuota())
     }
 
+    /// Runs blocking CLI work off the main actor and forwards cancellation into it. A bare
+    /// `Task.detached` does not inherit cancellation, so a cancelled sync (tab removed, app quitting)
+    /// used to leave the reader's `Task.isCancelled` checks false and its child process running to timeout.
+    nonisolated static func runCancellableOffMain<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let worker = Task.detached(priority: .utility) { try work() }
+        return try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
     nonisolated static func shouldEnableCommandShortcuts(
         globalEnabled: Bool,
         isTabBarVisible: Bool,
@@ -279,6 +295,7 @@ final class WindowOrchestrator: ObservableObject {
         var codexSet: Set<String> = []
         var geminiSet: Set<String> = []
         var claudeSet: Set<String> = []
+        var surfaces: [String: QuotaInspector.UsageSurface] = [:]
         var pathMap: [String: String] = [:]
 
         for provider in config.providers where provider.kind == .nativeApp {
@@ -294,10 +311,14 @@ final class WindowOrchestrator: ObservableObject {
             if ClaudeQuotaReader.supports(provider) {
                 claudeSet.insert(provider.id)
             }
+            if let surface = QuotaInspector.usageSurface(forBundleId: provider.resolvedBundleId) {
+                surfaces[provider.id] = surface
+            }
         }
         codexSupportedIds = codexSet
         geminiSupportedIds = geminiSet
         claudeSupportedIds = claudeSet
+        usageSurfaces = surfaces
         cachedResolvedAppPaths = pathMap
     }
 
@@ -589,14 +610,7 @@ final class WindowOrchestrator: ObservableObject {
             onSave: { [weak self] edit in
                 guard let self else { return false }
                 do {
-                    try self.mutateQuota(for: provider.id) { quota in
-                        if quota.remainingPercent != edit.remainingPercent || quota.resetAt != edit.resetAt {
-                            quota.applyManualShortWindowEdit(remainingPercent: edit.remainingPercent, resetAt: edit.resetAt)
-                        }
-                        if let weekly = edit.weekly {
-                            quota.applyManualWeeklyEdit(weekly)
-                        }
-                    }
+                    try self.mutateQuota(for: provider.id) { $0.applyManualEdit(edit) }
                     self.setStatusHint(L10n.t("\(provider.name) 用量已更新", "\(provider.name) quota updated"))
                     return true
                 } catch {
@@ -629,6 +643,7 @@ final class WindowOrchestrator: ObservableObject {
 
         let appURL = runningApp(for: provider)?.bundleURL ?? provider.resolvedAppURL
         guard let appURL, let executable = CodexQuotaReader.executable(in: appURL) else {
+            nextCodexQuotaRefreshAt = startedAt.addingTimeInterval(1800)
             return (nil, L10n.t("未找到 Codex CLI，请检查 ChatGPT 桌面应用的安装。", "Codex CLI not found. Check your ChatGPT desktop installation."))
         }
 
@@ -642,10 +657,13 @@ final class WindowOrchestrator: ObservableObject {
             defer { self.codexQuotaRequest = nil }
             let fetched: ProviderQuota
             do {
-                fetched = try await Task.detached(priority: .utility) {
+                fetched = try await Self.runCancellableOffMain {
                     try CodexQuotaReader.read(executable: executable, appURL: appURL)
-                }.value
+                }
             } catch {
+                if !Task.isCancelled, let delay = (error as? CodexQuotaReader.ReadError)?.passiveRetryDelay {
+                    self.nextCodexQuotaRefreshAt = Date().addingTimeInterval(delay)
+                }
                 return (nil, error.localizedDescription)
             }
 
@@ -701,6 +719,7 @@ final class WindowOrchestrator: ObservableObject {
 
         let appURL = runningApp(for: provider)?.bundleURL ?? provider.resolvedAppURL
         guard let appURL, let executable = GeminiQuotaReader.executable(in: appURL) else {
+            nextGeminiQuotaRefreshAt = startedAt.addingTimeInterval(1800)
             return (nil, L10n.t("未找到 Antigravity CLI（agy），请检查 Gemini.app 安装。", "Antigravity CLI (agy) not found. Check your Gemini.app installation."))
         }
 
@@ -714,15 +733,21 @@ final class WindowOrchestrator: ObservableObject {
 
             let fetched: ProviderQuota
             do {
-                fetched = try await Task.detached(priority: .utility) {
+                fetched = try await Self.runCancellableOffMain {
                     try GeminiQuotaReader.read(executable: executable, appURL: appURL)
-                }.value
+                }
             } catch {
-                // Back off passive polling when CLI is unsigned-in or untrusted so we don't retry every 3 min.
-                if case GeminiQuotaReader.ReadError.notSignedIn = error {
+                // Back off passive polling for errors a retry in 3 minutes will not fix;
+                // pause for 24h if `/usage` ever stops being handled as a zero-token local command.
+                switch error as? GeminiQuotaReader.ReadError {
+                case .notSignedIn:
                     self.nextGeminiQuotaRefreshAt = Date().addingTimeInterval(600)
-                } else if case GeminiQuotaReader.ReadError.untrustedBundle = error {
+                case .untrustedBundle:
                     self.nextGeminiQuotaRefreshAt = Date().addingTimeInterval(1800)
+                case .notLocalCommand:
+                    self.nextGeminiQuotaRefreshAt = Date().addingTimeInterval(86_400)
+                default:
+                    break
                 }
                 return (nil, error.localizedDescription)
             }
@@ -775,7 +800,9 @@ final class WindowOrchestrator: ObservableObject {
             return await request.task.value
         }
         let startedAt = Date()
-        nextClaudeQuotaRefreshAt = startedAt.addingTimeInterval(180)
+        // Claude's limits change only as it is used, so poll less often than Codex/Gemini; the
+        // refresh still snaps to the next reset, and the quota panel's Sync button reads on demand.
+        nextClaudeQuotaRefreshAt = startedAt.addingTimeInterval(Self.claudePassiveRefreshInterval)
 
         guard let executable = ClaudeQuotaReader.locateExecutable() else {
             nextClaudeQuotaRefreshAt = startedAt.addingTimeInterval(1800)
@@ -792,9 +819,9 @@ final class WindowOrchestrator: ObservableObject {
 
             let fetched: ProviderQuota
             do {
-                let raw = try await Task.detached(priority: .utility) {
+                let raw = try await Self.runCancellableOffMain {
                     try ClaudeQuotaReader.run(executable: executable)
-                }.value
+                }
                 fetched = try ClaudeQuotaReader.interpret(raw)
             } catch {
                 // Back off passive polling for errors a retry in 3 minutes will not fix.
@@ -859,7 +886,7 @@ final class WindowOrchestrator: ObservableObject {
     }
 
     func scanVisibleQuotaNow(for provider: AIProvider) -> (ProviderQuota?, String) {
-        guard provider.id == "gemini" || provider.id == "claude" else {
+        guard let surface = usageSurfaces[provider.id] else {
             return (nil, L10n.t("此标签暂未接入自动读取，可手动填写额度。", "Auto-sync is not configured for this tab. Enter values manually below."))
         }
         guard isAccessibilityTrusted else {
@@ -874,8 +901,8 @@ final class WindowOrchestrator: ObservableObject {
                 "\(provider.name) is not running. Open \(provider.name) first."
             ))
         }
-        guard let match = QuotaInspector.inspectVisibleQuota(for: app.processIdentifier, providerId: provider.id) else {
-            if provider.id == "claude" {
+        guard let match = QuotaInspector.inspectVisibleQuota(for: app.processIdentifier, surface: surface) else {
+            if surface == .claudeUsagePage {
                 return (nil, L10n.t(
                     "未检测到 Claude 用量页。请先在 Claude 内打开 Settings → Usage 页面停留 1~2 秒即可自动同步，或在下方手动校准。",
                     "Claude Usage page not detected. Open Settings → Usage inside Claude for 1–2 seconds to sync automatically, or set it manually below."
@@ -901,22 +928,7 @@ final class WindowOrchestrator: ObservableObject {
 
     private func mergeUIQuota(_ match: ParsedQuotaMatch, into providerId: String, resetTolerance: TimeInterval) throws -> ProviderQuota {
         try mutateQuota(for: providerId) { quota in
-            let previous = quota
-            if let percent = match.shortWindowPercent { quota.remainingPercent = percent }
-            if let reset = match.shortWindowResetAt,
-               abs(reset.timeIntervalSince(quota.resetAt ?? .distantPast)) > resetTolerance {
-                quota.resetAt = reset
-            }
-            if let percent = match.weeklyPercent { quota.weeklyRemainingPercent = percent }
-            if let reset = match.weeklyResetAt,
-               abs(reset.timeIntervalSince(quota.weeklyResetAt ?? .distantPast)) > resetTolerance {
-                quota.weeklyResetAt = reset
-            }
-            quota.label = "5h"
-            quota.weeklyLabel = L10n.t("周", "Wk")
-            quota.source = "ax_live"
-            quota.weeklySource = "ax_live"
-            if quota != previous { quota.updatedAt = Date() }
+            quota.applyUIReading(match, resetTolerance: resetTolerance)
         }
     }
 
@@ -940,7 +952,7 @@ final class WindowOrchestrator: ObservableObject {
         guard isAccessibilityTrusted, isTabBarVisible, !isDraggingTabBar, !isSwitchingTab else { return }
         guard let frontmost = NSWorkspace.shared.frontmostApplication,
               let matched = matchedNativeProvider(for: frontmost),
-              matched.id == "claude" else {
+              usageSurfaces[matched.id] == .claudeUsagePage else {
             return
         }
         guard recentPointerActivity(within: 3.5) else { return }
@@ -956,7 +968,7 @@ final class WindowOrchestrator: ObservableObject {
         let snapshot = snapshotOnScreenWindows()
         guard hasOnScreenWindow(forPID: frontmost.processIdentifier, in: snapshot) else { return }
 
-        guard let match = QuotaInspector.inspectVisibleQuota(for: frontmost.processIdentifier, providerId: matched.id) else {
+        guard let match = QuotaInspector.inspectVisibleQuota(for: frontmost.processIdentifier, surface: .claudeUsagePage) else {
             lastClaudeScanMissAt = now
             return
         }
@@ -1019,9 +1031,17 @@ final class WindowOrchestrator: ObservableObject {
             openConfig.activates = false
             NSWorkspace.shared.openApplication(at: appURL, configuration: openConfig) { [weak self] app, error in
                 Task { @MainActor in
-                    guard let self, self.tabSwitchRequestID == requestID,
-                          self.activeProviderId == provider.id,
-                          self.enabledProviders.contains(provider) else { return }
+                    // A newer tab switch owns isSwitchingTab, so leave it alone.
+                    guard let self, self.tabSwitchRequestID == requestID else { return }
+                    // The tab was removed, disabled or deselected during launch: end this switch,
+                    // or tracking and auto-hide (all gated on !isSwitchingTab) stay off for good.
+                    guard self.activeProviderId == provider.id,
+                          self.enabledProviders.contains(provider) else {
+                        self.isSwitchingTab = false
+                        self.setStatusHint(nil)
+                        self.syncVisibilityForCurrentSpace()
+                        return
+                    }
                     if let error {
                         self.setStatusHint(L10n.t(
                             "启动 \(provider.name) 失败: \(error.localizedDescription)",
@@ -1916,7 +1936,8 @@ final class WindowOrchestrator: ObservableObject {
         }
 
         // 3. Claude UI quota scanner (2.0s): ONLY needed when tab bar is visible AND Claude is frontmost.
-        let needClaudeScanner = isTabBarVisible && isManagedContextFrontmost && activeProviderId == "claude"
+        let needClaudeScanner = isTabBarVisible && isManagedContextFrontmost
+            && activeProviderId.flatMap { usageSurfaces[$0] } == .claudeUsagePage
         if needClaudeScanner {
             if uiQuotaScanTimer == nil {
                 let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in

@@ -361,15 +361,129 @@ struct GeminiQuotaReaderTests {
         let wrongCommand = """
         {"status": "SUCCESS", "command": {"name": "/other", "data": {"groups": []}}}
         """
-        #expect(throws: GeminiQuotaReader.ReadError.invalidOutput) {
+        #expect(throws: GeminiQuotaReader.ReadError.notLocalCommand) {
             _ = try GeminiQuotaReader.parseUsageJSON(Data(wrongCommand.utf8), now: fixedNow)
         }
+    }
+
+    @Test("Rejects an unnamed slash command and a contradictory failed usage response")
+    func requiresUsageCommandIdentity() {
+        let unnamed = #"{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[]}}}"#
+        #expect(throws: GeminiQuotaReader.ReadError.notLocalCommand) {
+            _ = try GeminiQuotaReader.parseUsageJSON(Data(unnamed.utf8), now: fixedNow)
+        }
+        let failed = #"{"status":"ERROR","num_turns":0,"command":{"name":"usage","data":{"groups":[]}}}"#
+        for response in [failed, #"{"status":"ERROR","num_turns":0}"#, #"{"error":"network unavailable"}"#] {
+            #expect(throws: GeminiQuotaReader.ReadError.invalidOutput) {
+                _ = try GeminiQuotaReader.parseUsageJSON(Data(response.utf8), now: fixedNow)
+            }
+        }
+    }
+
+    @Test("Throws notLocalCommand if agy ran a model turn (num_turns > 0) or omitted command payload")
+    func guardsAgainstNonLocalCommandSpendingTokens() {
+        let modelTurn = """
+        {
+          "conversation_id": "abc-123",
+          "status": "SUCCESS",
+          "num_turns": 1,
+          "response": "Here is your usage summary."
+        }
+        """
+        #expect(throws: GeminiQuotaReader.ReadError.notLocalCommand) {
+            _ = try GeminiQuotaReader.parseUsageJSON(Data(modelTurn.utf8), now: fixedNow)
+        }
+
+        let missingCommand = """
+        {
+          "status": "SUCCESS",
+          "num_turns": 0,
+          "response": "plain text"
+        }
+        """
+        #expect(throws: GeminiQuotaReader.ReadError.notLocalCommand) {
+            _ = try GeminiQuotaReader.parseUsageJSON(Data(missingCommand.utf8), now: fixedNow)
+        }
+    }
+
+    @Test("Cached ISO-8601 formatter parses fractional and whole-second timestamps consistently across repeated calls")
+    func parsesRepeatedISO8601TimestampsStably() throws {
+        let raw = """
+        {
+          "status": "SUCCESS",
+          "num_turns": 0,
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-01T15:30:00.500Z"},
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.50, "reset_time": "2026-12-07T08:00:00Z"}
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+        let first = try GeminiQuotaReader.parseUsageJSON(Data(raw.utf8), now: fixedNow)
+        let second = try GeminiQuotaReader.parseUsageJSON(Data(raw.utf8), now: fixedNow)
+        #expect(first.resetAt != nil)
+        #expect(first.weeklyResetAt != nil)
+        #expect(first.resetAt == second.resetAt)
+        #expect(first.weeklyResetAt == second.weeklyResetAt)
     }
 }
 
 @Suite("CodexQuotaReader")
 struct CodexQuotaReaderTests {
     private let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+    @Test("Quota probe inherits sign-in and proxy locations without unrelated variables")
+    func limitsProbeEnvironment() {
+        let environment = CodexQuotaReader.minimalEnvironment(from: [
+            "HOME": "/users/example", "CODEX_HOME": "/profiles/example",
+            "HTTPS_PROXY": "http://example.invalid:8080", "SSL_CERT_FILE": "/proxy/ca.pem",
+            "PATH": "/unrelated/bin", "OPENAI_API_KEY": "fixture-only", "DYLD_INSERT_LIBRARIES": "/unrelated.dylib"
+        ])
+        #expect(environment["HOME"] == "/users/example")
+        #expect(environment["CODEX_HOME"] == "/profiles/example")
+        #expect(environment["HTTPS_PROXY"] == "http://example.invalid:8080")
+        #expect(environment["SSL_CERT_FILE"] == "/proxy/ca.pem")
+        #expect(environment["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin")
+        #expect(environment["OPENAI_API_KEY"] == nil)
+        #expect(environment["DYLD_INSERT_LIBRARIES"] == nil)
+    }
+
+    @Test("Maps the installed app-server's signed-out error and backs off durable failures")
+    func classifiesAuthenticationAndBackoff() {
+        let signedOut = #"{"id":1,"error":{"code":-32603,"message":"codex account authentication required to read rate limits"}}"#
+        #expect(throws: CodexQuotaReader.ReadError.notSignedIn) {
+            _ = try CodexQuotaReader.parseRateLimitsLine(Data(signedOut.utf8), expectedId: 1, now: fixedNow)
+        }
+        #expect(CodexQuotaReader.ReadError.notSignedIn.passiveRetryDelay == 600)
+        #expect(CodexQuotaReader.ReadError.untrustedBundle.passiveRetryDelay == 1800)
+        #expect(CodexQuotaReader.ReadError.timeout.passiveRetryDelay == nil)
+    }
+
+    @Test("Codex probes reject a non-directory or a non-private SQLite home as launch errors")
+    func checksPrivateSQLiteHome() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try CodexQuotaReader.ensurePrivateDirectory(directory)
+        try CodexQuotaReader.ensurePrivateDirectory(directory)
+        let occupied = directory.appendingPathComponent("file")
+        try Data().write(to: occupied)
+        #expect(throws: CodexQuotaReader.ReadError.launch) {
+            try CodexQuotaReader.ensurePrivateDirectory(occupied)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        #expect(throws: CodexQuotaReader.ReadError.launch) {
+            try CodexQuotaReader.ensurePrivateDirectory(directory)
+        }
+    }
 
     @Test("Parses dual-window JSON-RPC rateLimits response")
     func parsesDualWindowResponse() throws {
@@ -469,8 +583,8 @@ struct ModelsAndOrchestratorStateTests {
             updatedAt: pastReset.addingTimeInterval(-3600)
         )
 
-        // User edits only the short window manually
-        quota.applyManualShortWindowEdit(remainingPercent: 80, resetAt: pastReset, now: pastReset.addingTimeInterval(-1800))
+        // User edits only the short window manually, after the weekly reset has already passed
+        quota.applyManualShortWindowEdit(remainingPercent: 80, resetAt: pastReset)
 
         // Short window follows manual semantics (past reset -> 100% / Reset)
         #expect(quota.effectiveRemainingPercent(now: fixedNow) == 100)
@@ -608,8 +722,8 @@ struct ClaudeQuotaReaderTests {
         ISO8601DateFormatter().date(from: string)!
     }
 
-    private func envelope(result: String, isError: Bool = false, localCommand: String? = "usage") -> Data {
-        var object: [String: Any] = ["type": "result", "subtype": "success", "is_error": isError, "num_turns": 0, "result": result]
+    private func envelope(result: String, isError: Bool = false, localCommand: String? = "usage", numTurns: Int = 0) -> Data {
+        var object: [String: Any] = ["type": "result", "subtype": "success", "is_error": isError, "num_turns": numTurns, "result": result]
         if let localCommand { object["local_command"] = localCommand }
         return try! JSONSerialization.data(withJSONObject: object)
     }
@@ -706,10 +820,26 @@ struct ClaudeQuotaReaderTests {
         #expect(throws: ClaudeQuotaReader.ReadError.processFailed(2)) {
             _ = try ClaudeQuotaReader.interpret(crashed, now: fixedNow)
         }
+        let networkFailure = ClaudeQuotaReader.RawOutput(
+            data: Data(#"{"error":"network unavailable"}"#.utf8), exitedCleanly: false, exitStatus: 2)
+        #expect(throws: ClaudeQuotaReader.ReadError.processFailed(2)) {
+            _ = try ClaudeQuotaReader.interpret(networkFailure, now: fixedNow)
+        }
 
         let ok = ClaudeQuotaReader.RawOutput(
             data: envelope(result: "Current session: 10% used"), exitedCleanly: true, exitStatus: 0)
         #expect(try ClaudeQuotaReader.interpret(ok, now: fixedNow).remainingPercent == 90)
+    }
+
+    @Test("Nonzero Claude turns stop polling even when marked as usage or the CLI exits nonzero")
+    func detectsModelTurnDespiteUsageMarker() {
+        let result = envelope(result: "Current session: 10% used", numTurns: 1)
+        #expect(throws: ClaudeQuotaReader.ReadError.notLocalCommand) {
+            _ = try ClaudeQuotaReader.parseUsageOutput(result, now: fixedNow)
+        }
+        #expect(throws: ClaudeQuotaReader.ReadError.notLocalCommand) {
+            _ = try ClaudeQuotaReader.interpret(.init(data: result, exitedCleanly: false, exitStatus: 1), now: fixedNow)
+        }
     }
 
     @Test("Claude CLI quotas wait for the next sync after a reset instead of showing a false 100%")
@@ -738,14 +868,15 @@ struct ManualWeeklyEditTests {
             updatedAt: fixedNow.addingTimeInterval(-60)
         )
         let newReset = fixedNow.addingTimeInterval(3 * 86400)
-        quota.applyManualWeeklyEdit(.set(remainingPercent: 55, resetAt: newReset), now: fixedNow)
+        quota.applyManualWeeklyEdit(.set(remainingPercent: 55, resetAt: newReset))
 
         #expect(quota.weeklyRemainingPercent == 55)
         #expect(quota.weeklyResetAt == newReset)
         #expect(quota.weeklySource == "manual")
         #expect(quota.source == CodexQuotaReader.source)
         #expect(quota.remainingPercent == 40)
-        #expect(quota.updatedAt == fixedNow)
+        // updatedAt records the last live reading, so a manual edit leaves it alone.
+        #expect(quota.updatedAt == fixedNow.addingTimeInterval(-60))
 
         // Manual weekly semantics: once the reset passes it shows 100% / Reset rather than Syncing.
         #expect(quota.effectiveWeeklyRemainingPercent(now: newReset.addingTimeInterval(60)) == 100)
@@ -760,7 +891,7 @@ struct ManualWeeklyEditTests {
             updatedAt: fixedNow.addingTimeInterval(-60)
         )
         var quota = original
-        quota.applyManualWeeklyEdit(.set(remainingPercent: 70, resetAt: reset), now: fixedNow)
+        quota.applyManualWeeklyEdit(.set(remainingPercent: 70, resetAt: reset))
         #expect(quota == original)
     }
 
@@ -771,11 +902,133 @@ struct ManualWeeklyEditTests {
             weeklyRemainingPercent: 70, weeklyResetAt: fixedNow.addingTimeInterval(86400), weeklyLabel: "Wk",
             source: "manual", weeklySource: "manual"
         )
-        quota.applyManualWeeklyEdit(.clear, now: fixedNow)
+        quota.applyManualWeeklyEdit(.clear)
         #expect(quota.weeklyRemainingPercent == nil)
         #expect(quota.weeklyResetAt == nil)
         #expect(quota.weeklySource == nil)
         #expect(quota.remainingPercent == 40)
         #expect(quota.compactPillText(now: fixedNow) == "5h 40%")
+    }
+}
+
+@Suite("Review fixes (2026-12-01)")
+struct ReviewFixTests {
+    private let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+    @Test("Bundled CLI containment rejects a symlink pointing to an executable outside the app")
+    func checksResolvedBundleContainment() throws {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bundle = directory.appendingPathComponent("Example.app")
+        let nested = bundle.appendingPathComponent("cli")
+        let outside = directory.appendingPathComponent("outside-cli")
+        defer { try? fm.removeItem(at: directory) }
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try Data().write(to: nested)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: nested.path)
+        #expect(BundleSecurityVerifier.isExecutableContained(nested, inside: bundle))
+        #expect(BundleSecurityVerifier.verifiedVendorBundleExecutable(
+            appURL: bundle, containing: nested, expectedTeamID: CodexQuotaReader.expectedTeamID) == nil)
+        try fm.moveItem(at: nested, to: outside)
+        try fm.createSymbolicLink(at: nested, withDestinationURL: outside)
+        #expect(!BundleSecurityVerifier.isExecutableContained(nested, inside: bundle))
+    }
+
+    @Test("A short-window AX reading leaves the other CLI window awaiting refresh")
+    func partialAccessibilityReadingKeepsWeeklyCLIState() {
+        let lastCLIRead = fixedNow.addingTimeInterval(-300)
+        var quota = ProviderQuota(remainingPercent: 40, weeklyRemainingPercent: 70,
+                                  weeklyResetAt: fixedNow.addingTimeInterval(-60),
+                                  source: ClaudeQuotaReader.source, updatedAt: lastCLIRead)
+        quota.applyUIReading(ParsedQuotaMatch(shortWindowPercent: 20), resetTolerance: 0, now: fixedNow)
+        #expect(quota.source == "ax_live")
+        #expect(quota.weeklySource == ClaudeQuotaReader.source)
+        #expect(quota.updatedAt == lastCLIRead)
+        #expect(quota.effectiveWeeklyRemainingPercent(now: fixedNow) == nil)
+        #expect(quota.formattedWeeklyCountdown(now: fixedNow) == L10n.t("待同步", "Syncing"))
+    }
+
+    @Test("A weekly-only sync resets the short editor fields to empty-window defaults")
+    @MainActor
+    func weeklyOnlyEditorSnapshot() {
+        let quota = ProviderQuota(weeklyRemainingPercent: 60, weeklyResetAt: fixedNow.addingTimeInterval(24 * 3600))
+        let fields = QuotaEditorView.shortFields(from: quota, now: fixedNow)
+        #expect(fields.percent == 100)
+        #expect(!fields.hasReset)
+        #expect(fields.resetDate == fixedNow.addingTimeInterval(5 * 3600))
+    }
+
+    @Test("A manual weekly edit after a live 5h reset keeps the 5h window on Syncing, not its stale %")
+    func manualWeeklyEditKeepsLiveShortWindowSyncing() {
+        let shortReset = fixedNow.addingTimeInterval(-300)
+        var quota = ProviderQuota(
+            remainingPercent: 22, resetAt: shortReset, label: "5h",
+            weeklyRemainingPercent: 80, weeklyResetAt: fixedNow.addingTimeInterval(86400),
+            source: ClaudeQuotaReader.source, weeklySource: ClaudeQuotaReader.source,
+            updatedAt: shortReset.addingTimeInterval(-600)
+        )
+        quota.applyManualEdit(ManualQuotaEdit(short: nil, weekly: .set(remainingPercent: 60, resetAt: nil)))
+
+        #expect(quota.weeklyRemainingPercent == 60)
+        #expect(quota.effectiveRemainingPercent(now: fixedNow) == nil)
+        #expect(quota.formattedCountdown(now: fixedNow) == L10n.t("待同步", "Syncing"))
+    }
+
+    @Test("Saving with untouched 5h controls leaves a live 5h window exactly as synced")
+    func untouchedShortControlsChangeNothing() {
+        let original = ProviderQuota(
+            remainingPercent: 46, resetAt: fixedNow.addingTimeInterval(-60), label: "5h",
+            source: CodexQuotaReader.source, updatedAt: fixedNow.addingTimeInterval(-3600)
+        )
+        var quota = original
+        quota.applyManualEdit(ManualQuotaEdit(short: nil, weekly: nil))
+        #expect(quota == original)
+
+        quota.applyManualEdit(ManualQuotaEdit(short: .init(remainingPercent: 70, resetAt: nil), weekly: nil))
+        #expect(quota.remainingPercent == 70)
+        #expect(quota.source == "manual")
+    }
+
+    @Test("Cancelling the caller reaches the detached CLI work")
+    func cancellationReachesDetachedWork() async {
+        let started = AsyncStream<Void>.makeStream()
+        let caller = Task {
+            try await WindowOrchestrator.runCancellableOffMain { () throws -> Bool in
+                started.continuation.yield()
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline {
+                    if Task.isCancelled { throw CancellationError() }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                return false
+            }
+        }
+        for await _ in started.stream { break }
+        let cancelledAt = Date()
+        caller.cancel()
+
+        let outcome = await caller.result
+        #expect(throws: CancellationError.self) { try outcome.get() }
+        // The worker stopped promptly instead of running to its 5 s deadline.
+        #expect(Date().timeIntervalSince(cancelledAt) < 2)
+    }
+
+    @Test("Usage surfaces follow the app's bundle ID, not the tab's id")
+    func usageSurfaceByBundleId() {
+        #expect(QuotaInspector.usageSurface(forBundleId: "com.anthropic.claudefordesktop") == .claudeUsagePage)
+        #expect(QuotaInspector.usageSurface(forBundleId: "com.google.GeminiMacOS") == .geminiPopover)
+        #expect(QuotaInspector.usageSurface(forBundleId: "com.openai.codex") == nil)
+        #expect(QuotaInspector.usageSurface(forBundleId: nil) == nil)
+    }
+
+    @Test("Reset clock text is stable across repeated (cached-formatter) calls")
+    func cachedClockFormatting() {
+        var cal = Calendar.current
+        cal.timeZone = .autoupdatingCurrent
+        let reset = cal.date(bySettingHour: 23, minute: 30, second: 0, of: fixedNow)!
+        let quota = ProviderQuota(remainingPercent: 50, resetAt: reset)
+        let now = cal.date(bySettingHour: 8, minute: 0, second: 0, of: fixedNow)!
+        #expect(quota.formattedResetClock(now: now) == "23:30")
+        #expect(quota.formattedResetClock(now: now) == "23:30")
     }
 }

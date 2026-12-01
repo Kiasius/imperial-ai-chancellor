@@ -36,6 +36,7 @@ enum CodexQuotaReader {
         case connection
         case timeout
         case cancelled
+        case notSignedIn
         case rejected
         case invalidOutput
         case missingQuota
@@ -55,6 +56,8 @@ enum CodexQuotaReader {
                 return L10n.t("读取 Codex 额度超时，请稍后重试。", "Timed out reading Codex quota. Please try again.")
             case .cancelled:
                 return L10n.t("已取消读取 Codex 额度。", "Codex quota sync was cancelled.")
+            case .notSignedIn:
+                return L10n.t("请先在 Codex 中登录 ChatGPT 账户。", "Sign in to a ChatGPT account in Codex first.")
             case .rejected:
                 return L10n.t("Codex 未返回额度，请检查 ChatGPT 登录状态和网络连接。", "Codex did not return quota data. Check your ChatGPT sign-in and network.")
             case .invalidOutput:
@@ -63,11 +66,29 @@ enum CodexQuotaReader {
                 return L10n.t("当前 Codex 账户未返回可显示的额度。", "The signed-in Codex account returned no displayable quota.")
             }
         }
+
+        var passiveRetryDelay: TimeInterval? {
+            switch self {
+            case .notSignedIn, .launch: return 600
+            case .untrustedBundle, .missingQuota: return 1800
+            default: return nil
+            }
+        }
     }
 
     private struct RPCError: Decodable {
-        let code: Int?
         let message: String?
+
+        var readError: ReadError {
+            let message = message?.lowercased() ?? ""
+            if message.contains("codex account authentication required")
+                || message.contains("chatgpt authentication required")
+                || message.contains("not signed in")
+                || message.contains("not logged in") {
+                return .notSignedIn
+            }
+            return .rejected
+        }
     }
 
     private struct EnvelopeHeader: Decodable {
@@ -129,8 +150,8 @@ enum CodexQuotaReader {
               header.method == nil else {
             return nil
         }
-        if header.error != nil {
-            throw ReadError.rejected
+        if let error = header.error {
+            throw error.readError
         }
         let reply: Reply
         do {
@@ -169,52 +190,117 @@ enum CodexQuotaReader {
               header.method == nil else {
             return false
         }
-        if header.error != nil {
-            throw ReadError.rejected
+        if let error = header.error {
+            throw error.readError
         }
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
             throw ReadError.invalidOutput
         }
-        guard obj["result"] != nil else {
-            throw ReadError.rejected
+        guard obj["result"] is [String: Any] else {
+            throw ReadError.invalidOutput
         }
         return true
+    }
+
+    /// Private, persistent SQLite home for the usage-only app-server (never the desktop app's own data).
+    static var sqliteHomeDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ImperialAIChancellor", isDirectory: true)
+            .appendingPathComponent("codex-usage-home", isDirectory: true)
+    }
+
+    static func minimalEnvironment(from inherited: [String: String]) -> [String: String] {
+        let passthrough = [
+            "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "CODEX_HOME",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "SSL_CERT_FILE", "SSL_CERT_DIR", "CODEX_CA_CERTIFICATE"
+        ]
+        var env = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            // Best effort on app-server versions that support this stdio remote-control opt-out.
+            "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED": "1"
+        ]
+        for key in passthrough { env[key] = inherited[key] }
+        return env
+    }
+
+    static func ensurePrivateDirectory(_ url: URL) throws {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let attributes = try fm.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory,
+                  attributes[.ownerAccountID] as? UInt == UInt(geteuid()),
+                  attributes[.posixPermissions] as? Int == 0o700 else { throw ReadError.launch }
+        } catch {
+            throw ReadError.launch
+        }
     }
 
     // The pipes perform blocking work on a background task, with one monotonic deadline for the whole session.
     static func read(executable: URL, appURL: URL? = nil, timeout: TimeInterval = 20) throws -> ProviderQuota {
         if Task.isCancelled { throw ReadError.cancelled }
 
+        let executableToRun: URL
         if let appURL {
-            guard BundleSecurityVerifier.verifyVendorBundle(
+            guard let verified = BundleSecurityVerifier.verifiedVendorBundleExecutable(
                 appURL: appURL,
                 containing: executable,
                 expectedTeamID: expectedTeamID
             ) else {
                 throw ReadError.untrustedBundle
             }
+            executableToRun = verified
+        } else {
+            executableToRun = executable
         }
 
+        // Keep this short-lived process's databases and logs separate from the desktop app. The SQLite
+        // home persists between syncs so each run doesn't rebuild its databases; logs stay per-run and
+        // are deleted, so nothing grows over time.
+        let sqliteHome = sqliteHomeDirectory
+        try ensurePrivateDirectory(sqliteHome)
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("imperial-codex-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-        )
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            throw ReadError.launch
+        }
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        // Keep this short-lived process's databases and logs separate from the desktop app.
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
+        let sqlitePath = String(decoding: try encoder.encode(sqliteHome.path), as: UTF8.self)
         let path = String(decoding: try encoder.encode(directory.path), as: UTF8.self)
         let input = Pipe()
         let output = Pipe()
         let writer = input.fileHandleForWriting
-        guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { throw ReadError.connection }
+        let inputFD = writer.fileDescriptor
+        let flags = fcntl(inputFD, F_GETFL)
+        guard flags != -1, fcntl(inputFD, F_SETFL, flags | O_NONBLOCK) != -1,
+              fcntl(inputFD, F_SETNOSIGPIPE, 1) != -1 else { throw ReadError.connection }
 
         let process = Process()
-        process.executableURL = executable
-        process.arguments = ["-c", "sqlite_home=\(path)", "-c", "log_dir=\(path)", "app-server", "--listen", "stdio://"]
+        process.executableURL = executableToRun
+        // Never start a thread or request MCP discovery. An empty mcp_servers override merges
+        // with existing entries rather than clearing them. Disable connector/plugin features too.
+        process.arguments = [
+            "-c", "sqlite_home=\(sqlitePath)", "-c", "log_dir=\(path)",
+            "-c", "analytics.enabled=false",
+            "-c", #"otel.exporter="none""#,
+            "-c", #"otel.trace_exporter="none""#,
+            "-c", #"otel.metrics_exporter="none""#,
+            "-c", "check_for_update_on_startup=false",
+            "-c", "features.apps=false",
+            "-c", "features.plugins=false",
+            "app-server", "--listen", "stdio://"
+        ]
         process.currentDirectoryURL = directory
+        process.environment = minimalEnvironment(from: ProcessInfo.processInfo.environment)
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -229,20 +315,11 @@ enum CodexQuotaReader {
 
         let deadline = DispatchTime.now() + timeout
         var response = Data()
+        var responseBytes = 0
         let stdout = output.fileHandleForReading.fileDescriptor
+        var bytes = [UInt8](repeating: 0, count: 4096)
 
         func writeAll(_ payload: Data) throws {
-            let fd = writer.fileDescriptor
-            let flags = fcntl(fd, F_GETFL)
-            if flags != -1 {
-                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-            }
-            defer {
-                if flags != -1 {
-                    _ = fcntl(fd, F_SETFL, flags)
-                }
-            }
-
             var written = 0
             try payload.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
@@ -251,7 +328,7 @@ enum CodexQuotaReader {
                     let nowNs = DispatchTime.now().uptimeNanoseconds
                     if nowNs >= deadline.uptimeNanoseconds { throw ReadError.timeout }
                     let remainingMs = Int32(min(200, max(1, (deadline.uptimeNanoseconds - nowNs + 999_999) / 1_000_000)))
-                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    var pfd = pollfd(fd: inputFD, events: Int16(POLLOUT), revents: 0)
                     let ready = poll(&pfd, 1, remainingMs)
                     if ready == 0 { continue }
                     if ready < 0 {
@@ -261,7 +338,7 @@ enum CodexQuotaReader {
                     if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
                         throw ReadError.connection
                     }
-                    let n = Darwin.write(fd, base.advanced(by: written), payload.count - written)
+                    let n = Darwin.write(inputFD, base.advanced(by: written), payload.count - written)
                     if n > 0 {
                         written += n
                     } else if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -299,12 +376,11 @@ enum CodexQuotaReader {
                     throw ReadError.connection
                 }
 
-                var bytes = [UInt8](repeating: 0, count: 4096)
                 let count = Darwin.read(stdout, &bytes, bytes.count)
                 if count < 0 && errno == EINTR { continue }
-                guard count > 0, response.count + count <= maxBufferBytes else {
-                    throw ReadError.connection
-                }
+                guard count > 0 else { throw ReadError.connection }
+                responseBytes += count
+                guard responseBytes <= maxBufferBytes else { throw ReadError.invalidOutput }
                 response.append(contentsOf: bytes.prefix(count))
             }
         }

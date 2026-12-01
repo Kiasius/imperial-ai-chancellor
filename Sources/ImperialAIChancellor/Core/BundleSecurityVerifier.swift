@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 
@@ -5,61 +6,70 @@ import Security
 /// and carries a valid macOS code signature from the expected Apple Developer Team ID.
 enum BundleSecurityVerifier {
     private struct CacheKey: Hashable {
-        let appPath: String
         let execPath: String
         let teamID: String
-        let execMtime: Date?
+    }
+
+    private struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let changeSeconds: Int
+        let changeNanoseconds: Int
+
+        init?(_ url: URL) {
+            var info = stat()
+            let status = url.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return Int32(-1) }
+                return lstat(path, &info)
+            }
+            guard status == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            changeSeconds = info.st_ctimespec.tv_sec
+            changeNanoseconds = info.st_ctimespec.tv_nsec
+        }
     }
 
     private static let cacheLock = NSLock()
-    private nonisolated(unsafe) static var verifiedCache: [CacheKey: Bool] = [:]
+    private nonisolated(unsafe) static var verifiedCache: [CacheKey: FileIdentity] = [:]
 
     /// Fast path check (safe on any thread): confirms the symlink-resolved executable strictly lies inside `appURL`.
     static func isExecutableContained(_ executable: URL, inside appURL: URL) -> Bool {
-        let resolvedApp = appURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedExec = executable.resolvingSymlinksInPath().standardizedFileURL.path
-        let prefix = resolvedApp.hasSuffix("/") ? resolvedApp : (resolvedApp + "/")
-        guard resolvedExec.hasPrefix(prefix) else { return false }
-        return FileManager.default.isExecutableFile(atPath: resolvedExec)
+        isResolvedExecutableContained(
+            executable.resolvingSymlinksInPath().standardizedFileURL,
+            inside: appURL.resolvingSymlinksInPath().standardizedFileURL
+        )
+    }
+
+    private static func isResolvedExecutableContained(_ executable: URL, inside app: URL) -> Bool {
+        let prefix = app.path.hasSuffix("/") ? app.path : app.path + "/"
+        return executable.path.hasPrefix(prefix) && FileManager.default.isExecutableFile(atPath: executable.path)
     }
 
     /// Cryptographically verifies the executable (and parent bundle Team ID) off the main thread
     /// without parsing multi-hundred-MB Electron `CodeResources` XML plists in-process.
+    /// Callers should spawn the returned symlink-resolved `URL` to prevent symlink swaps after verification.
+    static func verifiedVendorBundleExecutable(
+        appURL: URL,
+        containing executable: URL,
+        expectedTeamID: String
+    ) -> URL? {
+        let resolvedApp = appURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedExec = executable.resolvingSymlinksInPath().standardizedFileURL
+        guard isResolvedExecutableContained(resolvedExec, inside: resolvedApp),
+              verifyBundleTeamOnly(at: resolvedApp, expectedTeamID: expectedTeamID),
+              verifyExecutable(at: resolvedExec, expectedTeamID: expectedTeamID) else { return nil }
+        return resolvedExec
+    }
+
     static func verifyVendorBundle(
         appURL: URL,
         containing executable: URL,
         expectedTeamID: String
     ) -> Bool {
-        guard isExecutableContained(executable, inside: appURL) else { return false }
-
-        let resolvedApp = appURL.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedExec = executable.resolvingSymlinksInPath().standardizedFileURL
-        let key = CacheKey(
-            appPath: resolvedApp.path,
-            execPath: resolvedExec.path,
-            teamID: expectedTeamID,
-            execMtime: modDate(of: resolvedExec)
-        )
-
-        cacheLock.lock()
-        if let cached = verifiedCache[key] {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
-
-        // Strictly validate the exact executable binary we are about to spawn, and confirm its Team ID.
-        // Also confirm the parent `.app` bundle is signed by the same vendor Team ID (without hashing
-        // unrelated Electron resources, which avoids both ~20 MB in-process memory spikes and Electron
-        // auto-updater nested-resource false failures).
-        let execValid = verifySignedMachO(at: resolvedExec, expectedTeamID: expectedTeamID)
-        let parentMatchesTeam = verifyBundleTeamOnly(at: resolvedApp, expectedTeamID: expectedTeamID)
-        let valid = execValid && parentMatchesTeam
-
-        cacheLock.lock()
-        verifiedCache[key] = valid
-        cacheLock.unlock()
-        return valid
+        verifiedVendorBundleExecutable(appURL: appURL, containing: executable, expectedTeamID: expectedTeamID) != nil
     }
 
     /// Verifies a vendor CLI that is installed on its own rather than inside an `.app` bundle
@@ -67,28 +77,22 @@ enum BundleSecurityVerifier {
     /// returned symlink-resolved path, so a symlink swapped after this check is never executed.
     static func verifiedStandaloneExecutable(_ executable: URL, expectedTeamID: String) -> URL? {
         let resolvedExec = executable.resolvingSymlinksInPath().standardizedFileURL
-        guard FileManager.default.isExecutableFile(atPath: resolvedExec.path) else { return nil }
+        guard FileManager.default.isExecutableFile(atPath: resolvedExec.path),
+              verifyExecutable(at: resolvedExec, expectedTeamID: expectedTeamID) else { return nil }
+        return resolvedExec
+    }
 
-        let key = CacheKey(
-            appPath: "",
-            execPath: resolvedExec.path,
-            teamID: expectedTeamID,
-            execMtime: modDate(of: resolvedExec)
-        )
+    private static func verifyExecutable(at url: URL, expectedTeamID: String) -> Bool {
+        guard let identity = FileIdentity(url) else { return false }
+        let key = CacheKey(execPath: url.path, teamID: expectedTeamID)
+        if cacheLock.withLock({ verifiedCache[key] == identity }) { return true }
 
-        cacheLock.lock()
-        if let cached = verifiedCache[key] {
-            cacheLock.unlock()
-            return cached ? resolvedExec : nil
-        }
-        cacheLock.unlock()
-
-        let valid = verifySignedMachO(at: resolvedExec, expectedTeamID: expectedTeamID)
-
-        cacheLock.lock()
-        verifiedCache[key] = valid
-        cacheLock.unlock()
-        return valid ? resolvedExec : nil
+        // Reuse only successful checks of the same file. An updater can preserve the modification
+        // date when changing a binary, so use file identity and change time instead.
+        guard verifySignedMachO(at: url, expectedTeamID: expectedTeamID),
+              FileIdentity(url) == identity else { return false }
+        cacheLock.withLock { verifiedCache[key] = identity }
+        return true
     }
 
     private static func verifySignedMachO(at binaryURL: URL, expectedTeamID: String) -> Bool {
@@ -131,7 +135,4 @@ enum BundleSecurityVerifier {
         return teamID
     }
 
-    private static func modDate(of url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
-    }
 }

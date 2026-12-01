@@ -2,14 +2,31 @@
 
 All notable changes to Imperial AI Chancellor are documented in this file.
 
-## Unreleased
+## v0.7.0 — 2026-12-01
 
 ### Added
 - **Claude background quota sync (`Core/ClaudeQuotaReader.swift`, `Core/WindowOrchestrator.swift`)**: Claude now syncs its 5-hour and weekly rings like ChatGPT and Gemini, via the official Claude Code CLI (`claude -p /usage --output-format json`). `/usage` is answered as a local command (`num_turns: 0`), so it uses zero model tokens. Reset times are resolved in the time zone the CLI names. The CLI is verified as an Anthropic-signed Mach-O (Team ID `Q6L2SF6YDW`) before running, starts without user hooks, plugins or MCP servers, and saves no session. Sync backs off when the CLI is signed out or missing, and pauses for a day if `/usage` ever stops being local. The Claude Desktop `Settings -> Usage` scanner remains as a fallback and rests while CLI data is fresh.
 - **Weekly window in the quota editor (`UI/QuotaEditorWindow.swift`, `Models/UsageQuota.swift`)**: The calibration panel can now set, change or clear the weekly percentage and reset time. Only the user's own edits to the weekly controls are saved, so saving a 5-hour edit never turns a live weekly value into a manual one.
 
 ### Fixed
+- **Codex retry behaviour**: Signed-out and launch failures back off for 10 minutes. A missing CLI, an untrusted signature or an account without quota data backs off for 30 minutes. Manual sync remains available.
+- **Quota sync edge cases**: Claude and Antigravity pause passive sync after a non-local result even if the CLI exits unsuccessfully. Partial Accessibility scans preserve the source and age of the untouched CLI window. Opening a weekly-only reading in the editor clears previously displayed short-window values.
+- **CLI signature cache**: Checks parent bundle identity separately and reuses a successful executable check only while the resolved file's identity and change time match.
 - **Tab tooltip for unsupported providers (`UI/TabBarView.swift`)**: Tabs with no quota sync (for example web slots) no longer show Claude's Settings → Usage hint.
+- **Stale % after a manual edit (`Models/UsageQuota.swift`)**: Manual edits no longer advance `updatedAt`, which now records only the last live reading. Editing one window after the other live window has reset now shows `Syncing` for the reset window instead of its old percentage.
+- **Editor Save converting live values (`UI/QuotaEditorWindow.swift`)**: The 5-hour controls now track user edits the same way the weekly ones do. Saving without touching them keeps a live 5-hour value live instead of storing a manual 100%.
+- **Stuck tab switch (`Core/WindowOrchestrator.swift`)**: If a tab is removed, disabled or deselected while its app is still launching, the switch now ends cleanly. Before, window tracking and auto-hide stayed off until the next tab click.
+- **CLI sync cancellation (`Core/WindowOrchestrator.swift`)**: Cancelling a Codex, Gemini or Claude sync (removing the tab or quitting) now reaches the reader running off the main thread, so its child process is stopped instead of running until its 20 s timeout.
+- **Hardcoded provider IDs (`Core/QuotaInspector.swift`, `Core/WindowOrchestrator.swift`, `UI/TabBarView.swift`)**: The Accessibility usage scanners are now chosen by app bundle ID, so a Claude or Gemini tab added through `+` or renamed in `providers.json` still gets them (AGENTS.md §3.4).
+
+### Changed
+- **Lower sync cost (`Core/ClaudeQuotaReader.swift`, `Core/CodexQuotaReader.swift`, `Models/UsageQuota.swift`)**:
+  - Claude's passive refresh runs every 10 minutes, still snapping to the next reset.
+  - Each Claude probe runs with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`: measured 0.4 s and 0.35 s CPU per run, down from 1.4 s and 0.55 s. The probe refuses to run if its private folder can't be created.
+  - Codex keeps one private SQLite home in Application Support between syncs, instead of rebuilding one in a temp folder every run.
+  - The Codex probe passes only login-location, locale and proxy settings, suppresses optional telemetry, updates, plugins and connector features, and disables remote-control startup on supported CLI versions. It uses only the account quota RPC after the handshake. In seven paired samples with the bundled CLI and an isolated signed-out profile, median time, CPU and peak RSS were essentially unchanged. The remote-control loop stopped appearing.
+  - Gemini (`agy`) now runs from an isolated empty private probe folder with a minimal environment (measured 0.30 s CPU / 2.42 s real, down from 0.59 s CPU / 2.73 s real), caches its `ISO8601DateFormatter`s, enforces a 24-hour pause if `/usage` ever stops being handled as a zero-turn local command (`notLocalCommand`), and both Codex and Gemini spawn the symlink-resolved path returned by `BundleSecurityVerifier.verifiedVendorBundleExecutable`.
+  - Reset-clock formatting reuses cached `DateFormatter`s.
 
 ## v0.6.0 — 2026-11-30
 

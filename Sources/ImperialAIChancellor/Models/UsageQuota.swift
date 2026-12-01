@@ -14,6 +14,8 @@ struct ProviderQuota: Codable, Equatable, Sendable {
 
     var source: String?
     var weeklySource: String?
+    /// Time of the last CLI reading, or last Accessibility reading if no CLI window is retained.
+    /// Manual edits leave it alone so an expired CLI window shows "Syncing" rather than a stale %.
     var updatedAt: Date?
     var usageURL: String?
 
@@ -148,20 +150,63 @@ struct ProviderQuota: Codable, Equatable, Sendable {
         return "\(max(1, minutes))m"
     }
 
+    /// Applies what the quota editor saved. Each window changes only if the user edited its controls
+    /// and the values differ, so untouched live windows keep their live source.
+    mutating func applyManualEdit(_ edit: ManualQuotaEdit) {
+        if let short = edit.short, remainingPercent != short.remainingPercent || resetAt != short.resetAt {
+            applyManualShortWindowEdit(remainingPercent: short.remainingPercent, resetAt: short.resetAt)
+        }
+        if let weekly = edit.weekly {
+            applyManualWeeklyEdit(weekly)
+        }
+    }
+
+    mutating func applyUIReading(_ match: ParsedQuotaMatch, resetTolerance: TimeInterval, now: Date = Date()) {
+        let previous = self
+        let hasShort = match.shortWindowPercent != nil || match.shortWindowResetAt != nil
+        let hasWeekly = match.weeklyPercent != nil || match.weeklyResetAt != nil
+        if hasShort {
+            if !hasWeekly, weeklySource == nil, weeklyRemainingPercent != nil || weeklyResetAt != nil {
+                weeklySource = source
+            }
+            if let percent = match.shortWindowPercent { remainingPercent = percent }
+            if let reset = match.shortWindowResetAt,
+               abs(reset.timeIntervalSince(resetAt ?? .distantPast)) > resetTolerance {
+                resetAt = reset
+            }
+            label = "5h"
+            source = "ax_live"
+        }
+        if hasWeekly {
+            if let percent = match.weeklyPercent { weeklyRemainingPercent = percent }
+            if let reset = match.weeklyResetAt,
+               abs(reset.timeIntervalSince(weeklyResetAt ?? .distantPast)) > resetTolerance {
+                weeklyResetAt = reset
+            }
+            weeklyLabel = L10n.t("周", "Wk")
+            weeklySource = "ax_live"
+        }
+        // An unchanged CLI window still needs the timestamp of its last CLI reading.
+        let keepsShortCLI = isPrimaryLiveCLISource && (remainingPercent != nil || resetAt != nil)
+        let keepsWeeklyCLI = isWeeklyLiveCLISource && (weeklyRemainingPercent != nil || weeklyResetAt != nil)
+        if self != previous && !keepsShortCLI && !keepsWeeklyCLI {
+            updatedAt = now
+        }
+    }
+
     /// Preserves the weekly window's live CLI source semantics when the user manually edits only the short window.
-    mutating func applyManualShortWindowEdit(remainingPercent: Int, resetAt: Date?, now: Date = Date()) {
+    mutating func applyManualShortWindowEdit(remainingPercent: Int, resetAt: Date?) {
         if weeklySource == nil, (weeklyRemainingPercent != nil || weeklyResetAt != nil), Self.isLiveCLISourceName(source) {
             weeklySource = source
         }
         self.remainingPercent = remainingPercent
         self.resetAt = resetAt
         self.source = "manual"
-        self.updatedAt = now
     }
 
     /// Applies a manual weekly-window edit. The short window keeps its own source and values, and
     /// re-entering the values already stored leaves live sync semantics untouched.
-    mutating func applyManualWeeklyEdit(_ change: ManualQuotaEdit.WeeklyChange, now: Date = Date()) {
+    mutating func applyManualWeeklyEdit(_ change: ManualQuotaEdit.WeeklyChange) {
         switch change {
         case let .set(percent, resetAt):
             guard weeklyRemainingPercent != percent || weeklyResetAt != resetAt else { return }
@@ -175,22 +220,23 @@ struct ProviderQuota: Codable, Equatable, Sendable {
             weeklyLabel = nil
             weeklySource = nil
         }
-        updatedAt = now
     }
+
+    private static let clockFormatters = ClockFormatterCache()
 
     private static func formatClock(_ target: Date?, now: Date) -> String? {
         guard let target else { return nil }
         let cal = Calendar.current
-        let fmt = DateFormatter()
+        let format: String
         if cal.isDate(target, inSameDayAs: now) {
-            fmt.dateFormat = "HH:mm"
+            format = "HH:mm"
         } else if let tomorrow = cal.date(byAdding: .day, value: 1, to: now),
                   cal.isDate(target, inSameDayAs: tomorrow) {
-            fmt.dateFormat = L10n.t("明天 HH:mm", "'Tomorrow' HH:mm")
+            format = L10n.t("明天 HH:mm", "'Tomorrow' HH:mm")
         } else {
-            fmt.dateFormat = "MM/dd HH:mm"
+            format = "MM/dd HH:mm"
         }
-        return fmt.string(from: target)
+        return clockFormatters.formatter(for: format).string(from: target)
     }
 
     static func colorForPercent(_ pct: Int?) -> Color {
@@ -205,12 +251,36 @@ struct ProviderQuota: Codable, Equatable, Sendable {
     }
 }
 
+/// Reuses one `DateFormatter` per format string. Tab tooltips format reset clocks on every refresh,
+/// and creating a formatter is far costlier than using one (formatting is thread-safe).
+private final class ClockFormatterCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var formatters: [String: DateFormatter] = [:]
+
+    func formatter(for format: String) -> DateFormatter {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = formatters[format] { return cached }
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = format
+        formatters[format] = formatter
+        return formatter
+    }
+}
+
 /// What the quota editor's Save button asks to store.
 struct ManualQuotaEdit: Equatable, Sendable {
-    var remainingPercent: Int
-    var resetAt: Date?
+    /// `nil` when the 5-hour controls were left untouched, so a live short-window source is kept as is.
+    var short: ShortChange?
     /// `nil` when the weekly controls were left untouched, so a live weekly source is kept as is.
     var weekly: WeeklyChange?
+
+    struct ShortChange: Equatable, Sendable {
+        var remainingPercent: Int
+        var resetAt: Date?
+    }
 
     enum WeeklyChange: Equatable, Sendable {
         case set(remainingPercent: Int, resetAt: Date?)

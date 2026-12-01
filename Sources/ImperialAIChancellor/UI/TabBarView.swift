@@ -170,7 +170,7 @@ struct ProviderTabItemView: View {
     }
 
     private var canReadQuota: Bool {
-        supportsGemini || supportsClaude || provider.id == "claude" || supportsCodex
+        supportsGemini || supportsClaude || supportsCodex
     }
 
     private var quotaTooltip: String {

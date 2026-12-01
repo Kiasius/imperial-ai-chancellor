@@ -98,7 +98,7 @@ enum ClaudeQuotaReader {
             case .notLocalCommand:
                 return L10n.t(
                     "此版本的 Claude Code 未把 /usage 作为本地命令处理，为避免消耗额度已暂停自动同步。",
-                    "This Claude Code version did not handle /usage as a local command; auto-sync is paused so it never spends quota."
+                    "This Claude Code version did not handle /usage as a local command. Auto-sync has been paused to avoid further quota use."
                 )
             case .missingQuota:
                 return L10n.t(
@@ -114,11 +114,13 @@ enum ClaudeQuotaReader {
         let isError: Bool?
         let result: String?
         let localCommand: String?
+        let numTurns: Int?
 
         enum CodingKeys: String, CodingKey {
             case type, result
             case isError = "is_error"
             case localCommand = "local_command"
+            case numTurns = "num_turns"
         }
     }
 
@@ -142,11 +144,20 @@ enum ClaudeQuotaReader {
             throw ReadError.untrustedBinary
         }
 
+        // Never fall back to the app's own cwd: in a repo checkout `--setting-sources project` would
+        // then load that project's hooks and CLAUDE.md on every background check.
+        let workDir: URL
+        do {
+            workDir = try ensureProbeDirectory()
+        } catch {
+            throw ReadError.launch
+        }
+
         let stdoutPipe = Pipe()
         let process = Process()
         process.executableURL = verified
         process.arguments = arguments
-        process.currentDirectoryURL = try? ensureProbeDirectory()
+        process.currentDirectoryURL = workDir
         process.environment = minimalEnvironment()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdoutPipe
@@ -214,7 +225,9 @@ enum ClaudeQuotaReader {
     static func interpret(_ raw: RawOutput, now: Date = Date()) throws -> ProviderQuota {
         // A signed-out CLI exits non-zero but still explains why in its JSON envelope, so parse first.
         let parsed = Result { try parseUsageOutput(raw.data, now: now) }
-        if case let .failure(error as ReadError) = parsed, error == .notSignedIn { throw error }
+        if case let .failure(error as ReadError) = parsed, error == .notSignedIn || error == .notLocalCommand {
+            throw error
+        }
         guard raw.exitedCleanly else { throw ReadError.processFailed(raw.exitStatus) }
         return try parsed.get()
     }
@@ -236,9 +249,15 @@ enum ClaudeQuotaReader {
         return dir
     }
 
+    /// Only what the CLI needs to find its sign-in and network. Non-essential traffic (auto-update
+    /// checks, telemetry, error reporting) is off for these short checks: measured 0.4 s / 0.35 s CPU
+    /// per run instead of 1.4 s / 0.55 s, and the user's own Claude Code sessions still update normally.
     private static func minimalEnvironment() -> [String: String] {
         let inherited = ProcessInfo.processInfo.environment
-        var env = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        var env = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+        ]
         let passthrough = [
             "HOME", "USER", "LOGNAME", "TMPDIR", "LANG",
             "CLAUDE_CONFIG_DIR",
@@ -268,6 +287,11 @@ enum ClaudeQuotaReader {
         }
 
         if let type = envelope.type, type != "result" { throw ReadError.invalidOutput }
+        guard envelope.type != nil || envelope.localCommand != nil || envelope.numTurns != nil else {
+            throw ReadError.invalidOutput
+        }
+
+        if let turns = envelope.numTurns, turns != 0 { throw ReadError.notLocalCommand }
 
         if envelope.isError == true {
             let message = (envelope.result ?? "").lowercased()

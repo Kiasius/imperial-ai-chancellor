@@ -19,7 +19,9 @@ struct QuotaEditorView: View {
     @State private var weeklyRemainingPercent: Double
     @State private var hasWeeklyReset: Bool
     @State private var weeklyResetDate: Date
-    /// Set only by the user's own changes to weekly controls, never by a sync filling them in.
+    /// Set only by the user's own changes to each window's controls, never by a sync filling them in,
+    /// so Save never turns an untouched live value into a manual one.
+    @State private var shortEdited = false
     @State private var weeklyEdited = false
     @State private var scanMessage: String?
     @State private var isReading = false
@@ -51,35 +53,51 @@ struct QuotaEditorView: View {
         self.onClear = onClear
         self.onClose = onClose
 
-        let pct = Double(initialQuota.effectiveRemainingPercent() ?? 100)
-        _remainingPercent = State(initialValue: pct)
+        let now = Date()
+        let short = Self.shortFields(from: initialQuota, now: now)
+        _remainingPercent = State(initialValue: short.percent)
+        _hasResetTime = State(initialValue: short.hasReset)
+        _resetMode = State(initialValue: short.hasReset ? .clock : .relative)
+        _exactDate = State(initialValue: short.resetDate)
+        _hours = State(initialValue: short.hours)
+        _minutes = State(initialValue: short.minutes)
 
-        if let resetAt = initialQuota.resetAt, resetAt > Date() {
-            _hasResetTime = State(initialValue: true)
-            _resetMode = State(initialValue: .clock)
-            _exactDate = State(initialValue: resetAt)
-            let secs = Int(resetAt.timeIntervalSinceNow)
-            _hours = State(initialValue: max(0, secs / 3600))
-            _minutes = State(initialValue: max(0, (secs % 3600) / 60))
-        } else {
-            _hasResetTime = State(initialValue: false)
-        }
-
-        let weekly = Self.weeklyFields(from: initialQuota)
+        let weekly = Self.weeklyFields(from: initialQuota, now: now)
         _hasWeekly = State(initialValue: weekly.hasWeekly)
         _weeklyRemainingPercent = State(initialValue: weekly.percent)
         _hasWeeklyReset = State(initialValue: weekly.hasReset)
         _weeklyResetDate = State(initialValue: weekly.resetDate)
     }
 
+    static func shortFields(from quota: ProviderQuota, now: Date)
+        -> (percent: Double, hasReset: Bool, resetDate: Date, hours: Int, minutes: Int) {
+        let percent = Double(quota.effectiveRemainingPercent(now: now) ?? 100)
+        let reset = quota.resetAt.flatMap { $0 > now ? $0 : nil }
+        let resetDate = reset ?? now.addingTimeInterval(5 * 3600)
+        let seconds = Int(min(resetDate.timeIntervalSince(now), 168 * 3600 + 59 * 60))
+        return (percent, reset != nil, resetDate, seconds / 3600, (seconds % 3600) / 60)
+    }
+
     private static func weeklyFields(from quota: ProviderQuota, now: Date = Date())
         -> (hasWeekly: Bool, percent: Double, hasReset: Bool, resetDate: Date) {
         let hasWeekly = quota.weeklyRemainingPercent != nil || quota.weeklyResetAt != nil
-        let percent = Double(quota.effectiveWeeklyRemainingPercent(now: now) ?? quota.weeklyRemainingPercent ?? 100)
+        let value = quota.effectiveWeeklyRemainingPercent(now: now) ?? quota.weeklyRemainingPercent ?? 100
+        let percent = Double(max(0, min(100, value)))
         if let reset = quota.weeklyResetAt, reset > now {
             return (hasWeekly, percent, true, reset)
         }
         return (hasWeekly, percent, false, now.addingTimeInterval(7 * 86400))
+    }
+
+    /// Wraps a 5-hour control's binding so only user changes mark the short window as edited.
+    private func shortBinding<Value>(_ binding: Binding<Value>) -> Binding<Value> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: { newValue in
+                binding.wrappedValue = newValue
+                shortEdited = true
+            }
+        )
     }
 
     /// Wraps a weekly control's binding so only user changes mark the weekly window as edited.
@@ -118,25 +136,24 @@ struct QuotaEditorView: View {
                         let (detected, msg) = await onScanLive()
                         scanMessage = msg
                         isReading = false
-                        if let detected, let percent = detected.effectiveRemainingPercent() {
-                            remainingPercent = Double(percent)
-                            hasResetTime = detected.resetAt.map { $0 > Date() } ?? false
-                            if let resetAt = detected.resetAt, hasResetTime {
-                                resetMode = .clock
-                                exactDate = resetAt
-                                let seconds = Int(resetAt.timeIntervalSinceNow)
-                                hours = max(0, seconds / 3600)
-                                minutes = max(0, (seconds % 3600) / 60)
-                            }
-                        }
                         if let detected {
                             // The sync already saved these values, so they are not a manual edit.
-                            let weekly = Self.weeklyFields(from: detected)
+                            let now = Date()
+                            let short = Self.shortFields(from: detected, now: now)
+                            remainingPercent = short.percent
+                            hasResetTime = short.hasReset
+                            resetMode = short.hasReset ? .clock : .relative
+                            exactDate = short.resetDate
+                            hours = short.hours
+                            minutes = short.minutes
+
+                            let weekly = Self.weeklyFields(from: detected, now: now)
                             hasWeekly = weekly.hasWeekly
                             weeklyRemainingPercent = weekly.percent
                             hasWeeklyReset = weekly.hasReset
                             weeklyResetDate = weekly.resetDate
                             weeklyEdited = false
+                            shortEdited = false
                         }
                     }
                 } label: {
@@ -182,24 +199,26 @@ struct QuotaEditorView: View {
                         .font(.system(.title3, design: .rounded).weight(.bold))
                         .foregroundStyle(colorForPercent(Int(remainingPercent.rounded())))
                 }
-                Slider(value: $remainingPercent, in: 0...100, step: 1)
+                Slider(value: shortBinding($remainingPercent), in: 0...100, step: 1)
                 HStack(spacing: 6) {
                     ForEach([100, 80, 60, 40, 20, 0], id: \.self) { preset in
                         Button("\(preset)%") {
                             remainingPercent = Double(preset)
+                            shortEdited = true
                         }
                         .controlSize(.mini)
                     }
                 }
             }
+            .disabled(isReading)
 
             // Reset / Recovery Time
             VStack(alignment: .leading, spacing: 8) {
-                Toggle(L10n.t("设置恢复倒计时", "Set Reset Timer"), isOn: $hasResetTime)
+                Toggle(L10n.t("设置恢复倒计时", "Set Reset Timer"), isOn: shortBinding($hasResetTime))
                     .font(.subheadline.weight(.medium))
 
                 if hasResetTime {
-                    Picker(L10n.t("输入方式", "Input Mode"), selection: $resetMode) {
+                    Picker(L10n.t("输入方式", "Input Mode"), selection: shortBinding($resetMode)) {
                         ForEach(ResetInputMode.allCases, id: \.self) { mode in
                             Text(mode.displayName).tag(mode)
                         }
@@ -208,8 +227,8 @@ struct QuotaEditorView: View {
 
                     if resetMode == .relative {
                         HStack(spacing: 10) {
-                            Stepper(L10n.t("\(hours) 小时", "\(hours) hr"), value: $hours, in: 0...168)
-                            Stepper(L10n.t("\(minutes) 分钟", "\(minutes) min"), value: $minutes, in: 0...59)
+                            Stepper(L10n.t("\(hours) 小时", "\(hours) hr"), value: shortBinding($hours), in: 0...168)
+                            Stepper(L10n.t("\(minutes) 分钟", "\(minutes) min"), value: shortBinding($minutes), in: 0...59)
                         }
                         HStack(spacing: 6) {
                             quickDurationButton("1h", h: 1, m: 0)
@@ -221,13 +240,14 @@ struct QuotaEditorView: View {
                     } else {
                         DatePicker(
                             L10n.t("恢复时刻", "Reset Time"),
-                            selection: $exactDate,
+                            selection: shortBinding($exactDate),
                             in: Date()...,
                             displayedComponents: [.date, .hourAndMinute]
                         )
                     }
                 }
             }
+            .disabled(isReading)
 
             Divider()
 
@@ -258,6 +278,7 @@ struct QuotaEditorView: View {
                     }
                 }
             }
+            .disabled(isReading)
 
             HStack {
                 Button(L10n.t("清空显示", "Clear"), role: .destructive) {
@@ -286,6 +307,7 @@ struct QuotaEditorView: View {
         Button(title) {
             hours = h
             minutes = m
+            shortEdited = true
         }
         .controlSize(.mini)
     }
@@ -314,7 +336,10 @@ struct QuotaEditorView: View {
                 ? .set(remainingPercent: Int(weeklyRemainingPercent.rounded()), resetAt: hasWeeklyReset ? weeklyResetDate : nil)
                 : .clear
         }
-        let edit = ManualQuotaEdit(remainingPercent: Int(remainingPercent.rounded()), resetAt: resetAt, weekly: weekly)
+        let short = shortEdited
+            ? ManualQuotaEdit.ShortChange(remainingPercent: Int(remainingPercent.rounded()), resetAt: resetAt)
+            : nil
+        let edit = ManualQuotaEdit(short: short, weekly: weekly)
         if !onSave(edit) {
             scanMessage = L10n.t("无法更新用量配置文件。", "Failed to update usage configuration file.")
         }
