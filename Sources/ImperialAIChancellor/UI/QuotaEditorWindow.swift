@@ -5,7 +5,7 @@ struct QuotaEditorView: View {
     let provider: AIProvider
     let initialQuota: ProviderQuota
     let onScanLive: () async -> (ProviderQuota?, String)
-    let onSave: (Int, Date?) -> Bool
+    let onSave: (ManualQuotaEdit) -> Bool
     let onClear: () -> Bool
     let onClose: () -> Void
 
@@ -15,6 +15,12 @@ struct QuotaEditorView: View {
     @State private var hours: Int = 5
     @State private var minutes: Int = 0
     @State private var exactDate: Date = Date().addingTimeInterval(5 * 3600)
+    @State private var hasWeekly: Bool
+    @State private var weeklyRemainingPercent: Double
+    @State private var hasWeeklyReset: Bool
+    @State private var weeklyResetDate: Date
+    /// Set only by the user's own changes to weekly controls, never by a sync filling them in.
+    @State private var weeklyEdited = false
     @State private var scanMessage: String?
     @State private var isReading = false
 
@@ -34,7 +40,7 @@ struct QuotaEditorView: View {
         provider: AIProvider,
         initialQuota: ProviderQuota,
         onScanLive: @escaping () async -> (ProviderQuota?, String),
-        onSave: @escaping (Int, Date?) -> Bool,
+        onSave: @escaping (ManualQuotaEdit) -> Bool,
         onClear: @escaping () -> Bool,
         onClose: @escaping () -> Void
     ) {
@@ -58,6 +64,33 @@ struct QuotaEditorView: View {
         } else {
             _hasResetTime = State(initialValue: false)
         }
+
+        let weekly = Self.weeklyFields(from: initialQuota)
+        _hasWeekly = State(initialValue: weekly.hasWeekly)
+        _weeklyRemainingPercent = State(initialValue: weekly.percent)
+        _hasWeeklyReset = State(initialValue: weekly.hasReset)
+        _weeklyResetDate = State(initialValue: weekly.resetDate)
+    }
+
+    private static func weeklyFields(from quota: ProviderQuota, now: Date = Date())
+        -> (hasWeekly: Bool, percent: Double, hasReset: Bool, resetDate: Date) {
+        let hasWeekly = quota.weeklyRemainingPercent != nil || quota.weeklyResetAt != nil
+        let percent = Double(quota.effectiveWeeklyRemainingPercent(now: now) ?? quota.weeklyRemainingPercent ?? 100)
+        if let reset = quota.weeklyResetAt, reset > now {
+            return (hasWeekly, percent, true, reset)
+        }
+        return (hasWeekly, percent, false, now.addingTimeInterval(7 * 86400))
+    }
+
+    /// Wraps a weekly control's binding so only user changes mark the weekly window as edited.
+    private func weeklyBinding<Value>(_ binding: Binding<Value>) -> Binding<Value> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: { newValue in
+                binding.wrappedValue = newValue
+                weeklyEdited = true
+            }
+        )
     }
 
     var body: some View {
@@ -96,6 +129,15 @@ struct QuotaEditorView: View {
                                 minutes = max(0, (seconds % 3600) / 60)
                             }
                         }
+                        if let detected {
+                            // The sync already saved these values, so they are not a manual edit.
+                            let weekly = Self.weeklyFields(from: detected)
+                            hasWeekly = weekly.hasWeekly
+                            weeklyRemainingPercent = weekly.percent
+                            hasWeeklyReset = weekly.hasReset
+                            weeklyResetDate = weekly.resetDate
+                            weeklyEdited = false
+                        }
                     }
                 } label: {
                     let syncTitle: String = {
@@ -104,6 +146,9 @@ struct QuotaEditorView: View {
                         }
                         if GeminiQuotaReader.supports(provider) {
                             return L10n.t("从 Antigravity CLI 同步额度", "Sync from Antigravity CLI")
+                        }
+                        if ClaudeQuotaReader.supports(provider) {
+                            return L10n.t("从 Claude Code 同步额度", "Sync from Claude Code")
                         }
                         return L10n.t("扫描当前 \(provider.name) 界面读取", "Scan Current \(provider.name) Window")
                     }()
@@ -184,6 +229,36 @@ struct QuotaEditorView: View {
                 }
             }
 
+            Divider()
+
+            // Weekly Limit
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(L10n.t("周限额", "Weekly Limit"), isOn: weeklyBinding($hasWeekly))
+                    .font(.subheadline.weight(.medium))
+
+                if hasWeekly {
+                    HStack {
+                        Text(L10n.t("周剩余额度", "Weekly Remaining"))
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(Int(weeklyRemainingPercent.rounded()))%")
+                            .font(.system(.body, design: .rounded).weight(.bold))
+                            .foregroundStyle(colorForPercent(Int(weeklyRemainingPercent.rounded())))
+                    }
+                    Slider(value: weeklyBinding($weeklyRemainingPercent), in: 0...100, step: 1)
+
+                    Toggle(L10n.t("设置周恢复时刻", "Set Weekly Reset"), isOn: weeklyBinding($hasWeeklyReset))
+                    if hasWeeklyReset {
+                        DatePicker(
+                            L10n.t("周恢复时刻", "Weekly Reset"),
+                            selection: weeklyBinding($weeklyResetDate),
+                            in: Date()...,
+                            displayedComponents: [.date, .hourAndMinute]
+                        )
+                    }
+                }
+            }
+
             HStack {
                 Button(L10n.t("清空显示", "Clear"), role: .destructive) {
                     if !onClear() {
@@ -233,7 +308,14 @@ struct QuotaEditorView: View {
         } else {
             resetAt = nil
         }
-        if !onSave(Int(remainingPercent.rounded()), resetAt) {
+        var weekly: ManualQuotaEdit.WeeklyChange?
+        if weeklyEdited {
+            weekly = hasWeekly
+                ? .set(remainingPercent: Int(weeklyRemainingPercent.rounded()), resetAt: hasWeeklyReset ? weeklyResetDate : nil)
+                : .clear
+        }
+        let edit = ManualQuotaEdit(remainingPercent: Int(remainingPercent.rounded()), resetAt: resetAt, weekly: weekly)
+        if !onSave(edit) {
             scanMessage = L10n.t("无法更新用量配置文件。", "Failed to update usage configuration file.")
         }
     }
@@ -247,13 +329,13 @@ final class QuotaEditorWindowPresenter {
         provider: AIProvider,
         quota: ProviderQuota,
         onScanLive: @escaping () async -> (ProviderQuota?, String),
-        onSave: @escaping (Int, Date?) -> Bool,
+        onSave: @escaping (ManualQuotaEdit) -> Bool,
         onClear: @escaping () -> Bool
     ) {
         close()
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 410, height: 390),
+            contentRect: NSRect(x: 0, y: 0, width: 410, height: 520),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -266,8 +348,8 @@ final class QuotaEditorWindowPresenter {
             provider: provider,
             initialQuota: quota,
             onScanLive: onScanLive,
-            onSave: { [weak self] percent, resetAt in
-                guard onSave(percent, resetAt) else { return false }
+            onSave: { [weak self] edit in
+                guard onSave(edit) else { return false }
                 self?.close()
                 return true
             },

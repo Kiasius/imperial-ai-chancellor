@@ -155,6 +155,7 @@ struct ProviderTabItemView: View {
     let isRunning: Bool
     let supportsCodex: Bool
     let supportsGemini: Bool
+    let supportsClaude: Bool
     let resolvedAppPath: String?
     let quota: ProviderQuota
     let now: Date
@@ -169,7 +170,7 @@ struct ProviderTabItemView: View {
     }
 
     private var canReadQuota: Bool {
-        supportsGemini || provider.id == "claude" || supportsCodex
+        supportsGemini || supportsClaude || provider.id == "claude" || supportsCodex
     }
 
     private var quotaTooltip: String {
@@ -195,11 +196,14 @@ struct ProviderTabItemView: View {
         } else if let weekly = quota.weeklySegmentText(now: now) {
             parts.append(weekly)
         }
-        if parts.isEmpty, !supportsCodex, !supportsGemini {
+        if parts.isEmpty, supportsClaude {
             return L10n.t(
-                "打开 Claude 的 Settings → Usage 页面可自动同步，或点击打开面板手动校准",
-                "Open Claude Settings → Usage for automatic sync, or click to calibrate manually"
+                "安装 Claude Code 并运行 claude auth login 后自动同步；也可打开 Claude 的 Settings → Usage，或点击手动校准",
+                "Syncs automatically once Claude Code is installed and signed in (claude auth login); or open Claude Settings → Usage, or click to calibrate"
             )
+        }
+        if parts.isEmpty, !supportsCodex, !supportsGemini {
+            return L10n.t("点击打开额度校准面板", "Click to open quota calibration panel")
         }
         if quota.source == CodexQuotaReader.source, let updatedAt = quota.updatedAt {
             let formatted = updatedAt.formatted(date: .abbreviated, time: .shortened)
@@ -207,11 +211,16 @@ struct ProviderTabItemView: View {
         } else if quota.source == GeminiQuotaReader.source, let updatedAt = quota.updatedAt {
             let formatted = updatedAt.formatted(date: .abbreviated, time: .shortened)
             parts.append(L10n.t("Antigravity CLI 同步时间：\(formatted)", "Synced via Antigravity CLI: \(formatted)"))
+        } else if quota.source == ClaudeQuotaReader.source, let updatedAt = quota.updatedAt {
+            let formatted = updatedAt.formatted(date: .abbreviated, time: .shortened)
+            parts.append(L10n.t("Claude Code 同步时间：\(formatted)", "Synced via Claude Code: \(formatted)"))
         }
         if supportsCodex {
             parts.append(L10n.t("点击打开额度面板，可从 Codex 手动同步", "Click to open quota panel and sync from Codex"))
         } else if supportsGemini {
             parts.append(L10n.t("点击打开额度面板，可从 Antigravity CLI 手动同步", "Click to open quota panel and sync from Antigravity CLI"))
+        } else if supportsClaude {
+            parts.append(L10n.t("点击打开额度面板，可从 Claude Code 手动同步", "Click to open quota panel and sync from Claude Code"))
         } else {
             parts.append(L10n.t("点击打开额度校准面板", "Click to open quota calibration panel"))
         }
@@ -394,6 +403,7 @@ struct TabBarView: View {
                             isRunning: orchestrator.isProviderRunning(provider),
                             supportsCodex: orchestrator.supportsCodexQuota(for: provider.id),
                             supportsGemini: orchestrator.supportsGeminiQuota(for: provider.id),
+                            supportsClaude: orchestrator.supportsClaudeQuota(for: provider.id),
                             resolvedAppPath: orchestrator.cachedAppPath(for: provider.id),
                             quota: orchestrator.quota(for: provider.id),
                             now: orchestrator.clockTick,

@@ -30,6 +30,7 @@ final class WindowOrchestrator: ObservableObject {
     // Cached provider metadata (recomputed only when config or running/installed apps change)
     private var codexSupportedIds: Set<String> = []
     private var geminiSupportedIds: Set<String> = []
+    private var claudeSupportedIds: Set<String> = []
     private var cachedResolvedAppPaths: [String: String] = [:]
 
     private var isWebWindowVisible: Bool {
@@ -80,6 +81,8 @@ final class WindowOrchestrator: ObservableObject {
     private var nextCodexQuotaRefreshAt: Date = .distantPast
     private var geminiQuotaRequest: (providerID: String, task: Task<(ProviderQuota?, String), Never>)?
     private var nextGeminiQuotaRefreshAt: Date = .distantPast
+    private var claudeQuotaRequest: (providerID: String, task: Task<(ProviderQuota?, String), Never>)?
+    private var nextClaudeQuotaRefreshAt: Date = .distantPast
     private var switchTask: Task<Void, Never>?
     private var clearHintTask: Task<Void, Never>?
     private var tabSwitchRequestID = UUID()
@@ -157,6 +160,8 @@ final class WindowOrchestrator: ObservableObject {
         codexQuotaRequest = nil
         geminiQuotaRequest?.task.cancel()
         geminiQuotaRequest = nil
+        claudeQuotaRequest?.task.cancel()
+        claudeQuotaRequest = nil
         let nc = NSWorkspace.shared.notificationCenter
         for token in workspaceObserverTokens {
             nc.removeObserver(token)
@@ -177,6 +182,10 @@ final class WindowOrchestrator: ObservableObject {
         geminiSupportedIds.contains(providerId)
     }
 
+    func supportsClaudeQuota(for providerId: String) -> Bool {
+        claudeSupportedIds.contains(providerId)
+    }
+
     func cachedAppPath(for providerId: String) -> String? {
         cachedResolvedAppPaths[providerId]
     }
@@ -188,7 +197,8 @@ final class WindowOrchestrator: ObservableObject {
         Task {
             async let codex: Void = refreshCodexQuotaIfVisible()
             async let gemini: Void = refreshGeminiQuotaIfVisible()
-            _ = await (codex, gemini)
+            async let claude: Void = refreshClaudeQuotaIfVisible()
+            _ = await (codex, gemini, claude)
         }
     }
 
@@ -268,6 +278,7 @@ final class WindowOrchestrator: ObservableObject {
     private func rebuildProviderMetadataCache() {
         var codexSet: Set<String> = []
         var geminiSet: Set<String> = []
+        var claudeSet: Set<String> = []
         var pathMap: [String: String] = [:]
 
         for provider in config.providers where provider.kind == .nativeApp {
@@ -280,9 +291,13 @@ final class WindowOrchestrator: ObservableObject {
             if GeminiQuotaReader.supports(provider) {
                 geminiSet.insert(provider.id)
             }
+            if ClaudeQuotaReader.supports(provider) {
+                claudeSet.insert(provider.id)
+            }
         }
         codexSupportedIds = codexSet
         geminiSupportedIds = geminiSet
+        claudeSupportedIds = claudeSet
         cachedResolvedAppPaths = pathMap
     }
 
@@ -336,6 +351,10 @@ final class WindowOrchestrator: ObservableObject {
         if let req = geminiQuotaRequest, !enabledIds.contains(req.providerID) {
             req.task.cancel()
             geminiQuotaRequest = nil
+        }
+        if let req = claudeQuotaRequest, !enabledIds.contains(req.providerID) {
+            req.task.cancel()
+            claudeQuotaRequest = nil
         }
     }
 
@@ -558,14 +577,25 @@ final class WindowOrchestrator: ObservableObject {
                 }
                 if self.supportsCodexQuota(for: provider.id) { return await self.refreshCodexQuota(for: provider) }
                 if self.supportsGeminiQuota(for: provider.id) { return await self.refreshGeminiQuota(for: provider) }
+                if self.supportsClaudeQuota(for: provider.id) {
+                    let (synced, message) = await self.refreshClaudeQuota(for: provider)
+                    if synced != nil { return (synced, message) }
+                    // Without the CLI, an open Settings → Usage page in Claude Desktop can still be read.
+                    let (scanned, scanMessage) = self.scanVisibleQuotaNow(for: provider)
+                    return scanned != nil ? (scanned, scanMessage) : (nil, message)
+                }
                 return self.scanVisibleQuotaNow(for: provider)
             },
-            onSave: { [weak self] percent, resetAt in
+            onSave: { [weak self] edit in
                 guard let self else { return false }
                 do {
                     try self.mutateQuota(for: provider.id) { quota in
-                        guard quota.remainingPercent != percent || quota.resetAt != resetAt else { return }
-                        quota.applyManualShortWindowEdit(remainingPercent: percent, resetAt: resetAt)
+                        if quota.remainingPercent != edit.remainingPercent || quota.resetAt != edit.resetAt {
+                            quota.applyManualShortWindowEdit(remainingPercent: edit.remainingPercent, resetAt: edit.resetAt)
+                        }
+                        if let weekly = edit.weekly {
+                            quota.applyManualWeeklyEdit(weekly)
+                        }
                     }
                     self.setStatusHint(L10n.t("\(provider.name) 用量已更新", "\(provider.name) quota updated"))
                     return true
@@ -737,6 +767,97 @@ final class WindowOrchestrator: ObservableObject {
         _ = await refreshGeminiQuota(for: provider)
     }
 
+    private func refreshClaudeQuota(for provider: AIProvider) async -> (ProviderQuota?, String) {
+        if let request = claudeQuotaRequest {
+            guard request.providerID == provider.id else {
+                return (nil, L10n.t("正在读取另一个 Claude 标签，请稍后重试。", "Another Claude tab is currently syncing. Please try again shortly."))
+            }
+            return await request.task.value
+        }
+        let startedAt = Date()
+        nextClaudeQuotaRefreshAt = startedAt.addingTimeInterval(180)
+
+        guard let executable = ClaudeQuotaReader.locateExecutable() else {
+            nextClaudeQuotaRefreshAt = startedAt.addingTimeInterval(1800)
+            return (nil, ClaudeQuotaReader.ReadError.executableNotFound.localizedDescription)
+        }
+
+        let baselineQuota = (try? usageStore.load().quotas[provider.id]) ?? usageConfig.quotas[provider.id]
+
+        let task = Task { @MainActor [weak self] () -> (ProviderQuota?, String) in
+            guard let self else {
+                return (nil, L10n.t("内部状态不可用", "Internal state unavailable"))
+            }
+            defer { self.claudeQuotaRequest = nil }
+
+            let fetched: ProviderQuota
+            do {
+                let raw = try await Task.detached(priority: .utility) {
+                    try ClaudeQuotaReader.run(executable: executable)
+                }.value
+                fetched = try ClaudeQuotaReader.interpret(raw)
+            } catch {
+                // Back off passive polling for errors a retry in 3 minutes will not fix.
+                switch error as? ClaudeQuotaReader.ReadError {
+                case .notSignedIn?:
+                    self.nextClaudeQuotaRefreshAt = Date().addingTimeInterval(600)
+                case .untrustedBinary?, .missingQuota?:
+                    self.nextClaudeQuotaRefreshAt = Date().addingTimeInterval(1800)
+                case .notLocalCommand?:
+                    self.nextClaudeQuotaRefreshAt = Date().addingTimeInterval(24 * 3600)
+                default:
+                    break
+                }
+                return (nil, error.localizedDescription)
+            }
+
+            guard !Task.isCancelled else {
+                return (nil, ClaudeQuotaReader.ReadError.cancelled.localizedDescription)
+            }
+            guard self.enabledProviders.contains(provider) else {
+                return (nil, L10n.t("Claude 标签已变更，请重试。", "Claude tab changed. Please try again."))
+            }
+            do {
+                var didMerge = false
+                let saved = try self.mutateQuota(for: provider.id) { quota in
+                    guard Self.shouldMergeFetchedQuota(currentOnDisk: quota, baseline: baselineQuota) else { return }
+                    quota = fetched
+                    didMerge = true
+                }
+                guard didMerge else {
+                    return (nil, L10n.t("用量已在读取期间更新，请再试一次。", "Quota was updated while syncing. Please try again."))
+                }
+                let now = Date()
+                let nextReset = [saved.resetAt, saved.weeklyResetAt].compactMap { $0 }
+                    .filter { $0 > now }.min()
+                if let nextReset {
+                    self.nextClaudeQuotaRefreshAt = min(
+                        self.nextClaudeQuotaRefreshAt, max(nextReset, now.addingTimeInterval(10))
+                    )
+                }
+                let summary = saved.compactPillText() ?? ""
+                return (saved, L10n.t("已从 Claude Code 同步。\(summary)", "Synced from Claude Code. \(summary)"))
+            } catch {
+                return (nil, L10n.t("已读到 Claude 额度，但无法写入用量配置文件。", "Read Claude quota, but failed to write usage.json."))
+            }
+        }
+        claudeQuotaRequest = (provider.id, task)
+        return await task.value
+    }
+
+    private func refreshClaudeQuotaIfVisible() async {
+        guard isTabBarVisible, Date() >= nextClaudeQuotaRefreshAt,
+              let provider = enabledProviders.first(where: { supportsClaudeQuota(for: $0.id) }) else { return }
+        _ = await refreshClaudeQuota(for: provider)
+    }
+
+    /// True while the Claude Code CLI keeps this provider's quota fresh, so the AX page scanner can rest.
+    private func hasFreshClaudeCLIQuota(for providerId: String, now: Date = Date()) -> Bool {
+        let current = quota(for: providerId)
+        guard current.source == ClaudeQuotaReader.source, let updatedAt = current.updatedAt else { return false }
+        return now.timeIntervalSince(updatedAt) < 600
+    }
+
     func scanVisibleQuotaNow(for provider: AIProvider) -> (ProviderQuota?, String) {
         guard provider.id == "gemini" || provider.id == "claude" else {
             return (nil, L10n.t("此标签暂未接入自动读取，可手动填写额度。", "Auto-sync is not configured for this tab. Enter values manually below."))
@@ -824,6 +945,7 @@ final class WindowOrchestrator: ObservableObject {
         }
         guard recentPointerActivity(within: 3.5) else { return }
         let now = Date()
+        if hasFreshClaudeCLIQuota(for: matched.id, now: now) { return }
         if let lastSync = lastPassiveQuotaSyncAt[matched.id], now.timeIntervalSince(lastSync) < 45 {
             return
         }
@@ -1234,7 +1356,8 @@ final class WindowOrchestrator: ObservableObject {
                 Task {
                     async let codex: Void = refreshCodexQuotaIfVisible()
                     async let gemini: Void = refreshGeminiQuotaIfVisible()
-                    _ = await (codex, gemini)
+                    async let claude: Void = refreshClaudeQuotaIfVisible()
+                    _ = await (codex, gemini, claude)
                 }
             }
         }
@@ -1780,7 +1903,8 @@ final class WindowOrchestrator: ObservableObject {
                         self.clockTick = Date()
                         async let codex: Void = self.refreshCodexQuotaIfVisible()
                         async let gemini: Void = self.refreshGeminiQuotaIfVisible()
-                        _ = await (codex, gemini)
+                        async let claude: Void = self.refreshClaudeQuotaIfVisible()
+                        _ = await (codex, gemini, claude)
                     }
                 }
                 t.tolerance = 4.0

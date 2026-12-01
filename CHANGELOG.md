@@ -2,6 +2,15 @@
 
 All notable changes to Imperial AI Chancellor are documented in this file.
 
+## Unreleased
+
+### Added
+- **Claude background quota sync (`Core/ClaudeQuotaReader.swift`, `Core/WindowOrchestrator.swift`)**: Claude now syncs its 5-hour and weekly rings like ChatGPT and Gemini, via the official Claude Code CLI (`claude -p /usage --output-format json`). `/usage` is answered as a local command (`num_turns: 0`), so it uses zero model tokens. Reset times are resolved in the time zone the CLI names. The CLI is verified as an Anthropic-signed Mach-O (Team ID `Q6L2SF6YDW`) before running, starts without user hooks, plugins or MCP servers, and saves no session. Sync backs off when the CLI is signed out or missing, and pauses for a day if `/usage` ever stops being local. The Claude Desktop `Settings -> Usage` scanner remains as a fallback and rests while CLI data is fresh.
+- **Weekly window in the quota editor (`UI/QuotaEditorWindow.swift`, `Models/UsageQuota.swift`)**: The calibration panel can now set, change or clear the weekly percentage and reset time. Only the user's own edits to the weekly controls are saved, so saving a 5-hour edit never turns a live weekly value into a manual one.
+
+### Fixed
+- **Tab tooltip for unsupported providers (`UI/TabBarView.swift`)**: Tabs with no quota sync (for example web slots) no longer show Claude's Settings → Usage hint.
+
 ## v0.6.0 — 2026-11-30
 
 ### Fixed

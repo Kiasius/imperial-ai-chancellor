@@ -597,3 +597,185 @@ struct ModelsAndOrchestratorStateTests {
         #expect(roundTripped.settings.glassStyle == .regular)
     }
 }
+
+@Suite("ClaudeQuotaReader")
+@MainActor
+struct ClaudeQuotaReaderTests {
+    /// 2026-12-01 10:56 UTC (London is on UTC in December).
+    private let fixedNow = ISO8601DateFormatter().date(from: "2026-12-01T10:56:00Z")!
+
+    private func iso(_ string: String) -> Date {
+        ISO8601DateFormatter().date(from: string)!
+    }
+
+    private func envelope(result: String, isError: Bool = false, localCommand: String? = "usage") -> Data {
+        var object: [String: Any] = ["type": "result", "subtype": "success", "is_error": isError, "num_turns": 0, "result": result]
+        if let localCommand { object["local_command"] = localCommand }
+        return try! JSONSerialization.data(withJSONObject: object)
+    }
+
+    @Test("Parses the real claude -p /usage JSON envelope in the zone it names")
+    func parsesRealEnvelope() throws {
+        let text = """
+        You are currently using your subscription to power your Claude Code usage
+
+        Current session: 16% used · resets Dec 1 at 3:40pm (Europe/London)
+        Current week (all models): 3% used · resets Dec 3 at 7am (Europe/London)
+
+        What's contributing to your usage?
+        Last 24h · 39 requests · 2 sessions
+          46%  See what fills your context · run /context
+        """
+        let quota = try ClaudeQuotaReader.parseUsageOutput(envelope(result: text), now: fixedNow)
+        #expect(quota.remainingPercent == 84)
+        #expect(quota.resetAt == iso("2026-12-01T15:40:00Z"))
+        #expect(quota.label == "5h")
+        #expect(quota.weeklyRemainingPercent == 97)
+        #expect(quota.weeklyResetAt == iso("2026-12-03T07:00:00Z"))
+        #expect(quota.source == ClaudeQuotaReader.source)
+        #expect(quota.weeklySource == ClaudeQuotaReader.source)
+        #expect(quota.updatedAt == fixedNow)
+    }
+
+    @Test("Resolves reset clock in the CLI's named zone, not the Mac's")
+    func usesNamedTimeZone() throws {
+        let text = "Current session: 40% used · resets Dec 1 at 3:40pm (America/New_York)"
+        let quota = try ClaudeQuotaReader.parseUsageText(text, now: fixedNow)
+        #expect(quota.remainingPercent == 60)
+        #expect(quota.resetAt == iso("2026-12-01T20:40:00Z"))
+        #expect(quota.weeklyRemainingPercent == nil)
+    }
+
+    @Test("Prefers the all-models weekly row and ignores model-only rows")
+    func ignoresModelSpecificWeeklyRows() throws {
+        let text = """
+        Current week (Sonnet only): 90% used · resets Dec 3 at 7am (Europe/London)
+        Current week (all models): 25% used · resets Dec 3 at 7am (Europe/London)
+        """
+        let quota = try ClaudeQuotaReader.parseUsageText(text, now: fixedNow)
+        #expect(quota.remainingPercent == nil)
+        #expect(quota.weeklyRemainingPercent == 75)
+
+        let plain = try ClaudeQuotaReader.parseUsageText("Current week: 10% used", now: fixedNow)
+        #expect(plain.weeklyRemainingPercent == 90)
+        #expect(plain.weeklyResetAt == nil)
+    }
+
+    @Test("Drops a stale or out-of-window reset but keeps the percentage")
+    func dropsStaleReset() throws {
+        // 9:00am already passed on Dec 1, so the parser rolls to next year: outside a 5h window.
+        let text = "Current session: 50% used · resets Dec 1 at 9am (Europe/London)"
+        let quota = try ClaudeQuotaReader.parseUsageText(text, now: fixedNow)
+        #expect(quota.remainingPercent == 50)
+        #expect(quota.resetAt == nil)
+    }
+
+    @Test("Maps sign-in, non-local, API-key and malformed output to precise errors")
+    func mapsErrors() {
+        #expect(throws: ClaudeQuotaReader.ReadError.notSignedIn) {
+            _ = try ClaudeQuotaReader.parseUsageOutput(
+                envelope(result: "Not logged in · Please run /login", isError: true), now: fixedNow)
+        }
+        #expect(throws: ClaudeQuotaReader.ReadError.rejected) {
+            _ = try ClaudeQuotaReader.parseUsageOutput(envelope(result: "Server error", isError: true), now: fixedNow)
+        }
+        #expect(throws: ClaudeQuotaReader.ReadError.notLocalCommand) {
+            _ = try ClaudeQuotaReader.parseUsageOutput(
+                envelope(result: "Current session: 10% used", localCommand: nil), now: fixedNow)
+        }
+        #expect(throws: ClaudeQuotaReader.ReadError.missingQuota) {
+            _ = try ClaudeQuotaReader.parseUsageOutput(
+                envelope(result: "You are currently using API usage billing"), now: fixedNow)
+        }
+        #expect(throws: ClaudeQuotaReader.ReadError.invalidOutput) {
+            _ = try ClaudeQuotaReader.parseUsageOutput(Data("not json".utf8), now: fixedNow)
+        }
+    }
+
+    @Test("A failed exit reports sign-in when the envelope says so, otherwise the exit status")
+    func interpretsExitStatus() throws {
+        let signedOut = ClaudeQuotaReader.RawOutput(
+            data: envelope(result: "Not logged in · Please run /login", isError: true),
+            exitedCleanly: false, exitStatus: 1)
+        #expect(throws: ClaudeQuotaReader.ReadError.notSignedIn) {
+            _ = try ClaudeQuotaReader.interpret(signedOut, now: fixedNow)
+        }
+
+        let crashed = ClaudeQuotaReader.RawOutput(
+            data: envelope(result: "Current session: 10% used"), exitedCleanly: false, exitStatus: 2)
+        #expect(throws: ClaudeQuotaReader.ReadError.processFailed(2)) {
+            _ = try ClaudeQuotaReader.interpret(crashed, now: fixedNow)
+        }
+
+        let ok = ClaudeQuotaReader.RawOutput(
+            data: envelope(result: "Current session: 10% used"), exitedCleanly: true, exitStatus: 0)
+        #expect(try ClaudeQuotaReader.interpret(ok, now: fixedNow).remainingPercent == 90)
+    }
+
+    @Test("Claude CLI quotas wait for the next sync after a reset instead of showing a false 100%")
+    func cliSourceIsLive() throws {
+        let quota = try ClaudeQuotaReader.parseUsageText(
+            "Current session: 70% used · resets Dec 1 at 3:40pm (Europe/London)", now: fixedNow)
+        let afterReset = iso("2026-12-01T15:45:00Z")
+        #expect(quota.effectiveRemainingPercent(now: afterReset) == nil)
+        #expect(quota.formattedCountdown(now: afterReset) == L10n.t("待同步", "Syncing"))
+    }
+}
+
+@Suite("Manual weekly quota edits")
+struct ManualWeeklyEditTests {
+    private let fixedNow = Date(timeIntervalSince1970: 1_760_000_000)
+
+    @Test("Setting weekly values keeps the short window's live source and values")
+    func weeklyEditKeepsShortWindow() {
+        var quota = ProviderQuota(
+            remainingPercent: 40,
+            resetAt: fixedNow.addingTimeInterval(3600),
+            label: "5h",
+            weeklyRemainingPercent: 70,
+            weeklyResetAt: fixedNow.addingTimeInterval(86400),
+            source: CodexQuotaReader.source,
+            updatedAt: fixedNow.addingTimeInterval(-60)
+        )
+        let newReset = fixedNow.addingTimeInterval(3 * 86400)
+        quota.applyManualWeeklyEdit(.set(remainingPercent: 55, resetAt: newReset), now: fixedNow)
+
+        #expect(quota.weeklyRemainingPercent == 55)
+        #expect(quota.weeklyResetAt == newReset)
+        #expect(quota.weeklySource == "manual")
+        #expect(quota.source == CodexQuotaReader.source)
+        #expect(quota.remainingPercent == 40)
+        #expect(quota.updatedAt == fixedNow)
+
+        // Manual weekly semantics: once the reset passes it shows 100% / Reset rather than Syncing.
+        #expect(quota.effectiveWeeklyRemainingPercent(now: newReset.addingTimeInterval(60)) == 100)
+    }
+
+    @Test("Re-entering the stored weekly values changes nothing")
+    func identicalWeeklyEditIsNoOp() {
+        let reset = fixedNow.addingTimeInterval(86400)
+        let original = ProviderQuota(
+            weeklyRemainingPercent: 70, weeklyResetAt: reset,
+            source: GeminiQuotaReader.source, weeklySource: GeminiQuotaReader.source,
+            updatedAt: fixedNow.addingTimeInterval(-60)
+        )
+        var quota = original
+        quota.applyManualWeeklyEdit(.set(remainingPercent: 70, resetAt: reset), now: fixedNow)
+        #expect(quota == original)
+    }
+
+    @Test("Clearing removes the weekly window only")
+    func clearRemovesWeeklyWindow() {
+        var quota = ProviderQuota(
+            remainingPercent: 40, label: "5h",
+            weeklyRemainingPercent: 70, weeklyResetAt: fixedNow.addingTimeInterval(86400), weeklyLabel: "Wk",
+            source: "manual", weeklySource: "manual"
+        )
+        quota.applyManualWeeklyEdit(.clear, now: fixedNow)
+        #expect(quota.weeklyRemainingPercent == nil)
+        #expect(quota.weeklyResetAt == nil)
+        #expect(quota.weeklySource == nil)
+        #expect(quota.remainingPercent == 40)
+        #expect(quota.compactPillText(now: fixedNow) == "5h 40%")
+    }
+}

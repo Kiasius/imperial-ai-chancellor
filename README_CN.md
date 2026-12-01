@@ -67,7 +67,8 @@
   - 环内居中显示剩余百分比，右侧并排显示 5 小时与周限额的恢复倒计时（如 `4h34m`、`3d20h`）。
   - **ChatGPT（Codex）**：通过 `ChatGPT.app` 内经 OpenAI 官方签名的 `codex` 二进制后台静默同步（执行前校验包内路径、Mach-O 签名与开发者 Team ID），不消耗模型 Token。
   - **Gemini（Antigravity）**：通过 `Gemini.app` 内经 Google 官方签名的 `agy` CLI（`--disable-slash-commands=false --print /usage --output-format json`，执行前校验签名与 Team ID）后台静默同步，命中内建 `/usage` 命令时不消耗模型 Token。
-  - **Claude 及其他应用**：支持手动快速校准、可选读取 Claude `Settings -> Usage` 界面文字，以及通过热加载的 `config/usage.json` 接入外部脚本。
+  - **Claude**：通过 Anthropic 官方签名的 Claude Code CLI（`claude -p /usage --output-format json`）后台静默同步；`/usage` 作为本地命令处理，不消耗模型 Token。执行前校验 Mach-O 签名与开发者 Team ID，在空的私有目录中运行，不加载用户 hooks、插件与 MCP 服务器，也不写入会话记录。未安装 CLI 时仍可通过辅助功能读取 Claude `Settings -> Usage` 页面。
+  - **其他应用**：支持手动校准（5 小时与周限额），以及通过热加载的 `config/usage.json` 接入外部脚本。
 - **上下文感知 `⌘1`-`⌘9` 与全局 `⌃⌥1`-`⌃⌥9` 快捷键**：仅在受管 AI 应用或内置 WebView 位于前台时接管 `⌘1`-`⌘9`（即使固定显示标签栏，切去 Safari、Chrome、Finder 或编辑器时也会自动释放；菜单栏可选开启全局模式）。同时提供随时可用的全局快捷键 `⌃⌥1`-`⌃⌥9` 切换标签，以及 `⌃⌥Space` 手动显隐标签栏。
 - **自动发现、开机自启与中英文自适应**：首次启动扫描 `/Applications` 与 `~/Applications`，支持标准版 ChatGPT（`com.openai.chat`）与 Codex（`com.openai.codex`）并存识别，同时支持 Gemini / Antigravity、Claude、Perplexity、Poe、Grok，也支持点击 `+` 添加任意 `.app` 或内置 WebView 槽位；内置原生 `SMAppService` 登录自启动开关（含系统设置待批准引导），界面随系统语言自动切换简体中文与英文。
 - **轻量纯原生实现**：纯 Swift 编写，零第三方依赖，无需安装 Xcode。Apple Silicon macOS 下开启液态玻璃与后台 CLI 同步实测：冷启动物理内存约 27 MB，稳态约 35-38 MB（0 泄漏），静置 CPU 0.0%、空闲唤醒 0 次/秒。
@@ -108,13 +109,19 @@ open "build/Imperial AI Chancellor.app"
   ```bash
   "/Applications/Gemini.app/Contents/Helpers/agy" acp --login
   ```
+- **Claude（Claude Code）**：安装原生 [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) CLI（识别 `~/.local/bin/claude`、`/opt/homebrew/bin/claude` 或 `/usr/local/bin/claude`），并在终端登录一次：
+  ```bash
+  claude auth login
+  ```
+  仅 Claude 订阅账户提供 5 小时与每周限额。
+
   登录后标签栏可见期间每 3 分钟静默刷新一次；如需立即同步，点击额度圆环打开校准面板再点击同步按钮即可。
 
 ---
 
 ## 隐私、安全与免责声明
 
-- **无遥测、无自建服务端**：程序本身不收集任何统计数据，也不连接自建服务器。开启额度同步时，由用户本机已登录的官方 CLI（`codex`、`agy`）按各自厂商协议查询额度。
+- **无遥测、无自建服务端**：程序本身不收集任何统计数据，也不连接自建服务器。开启额度同步时，由用户本机已登录的官方 CLI（`codex`、`agy`、`claude`）按各自厂商协议查询额度。
 - **执行官方 CLI 前校验代码签名**：自动调用厂商 CLI 前会校验符号链接解析后的包内路径、Mach-O 代码签名与 Apple 开发者 Team ID（OpenAI / Google）。
 - **不记录按键、不窃取凭据**：不采集键盘输入、剪贴板、屏幕画面或聊天记录，不修改任何第三方 `.app`，不读取第三方钥匙串或浏览器 Cookie。闲置降频仅通过 `CGEventSource.secondsSinceLastEventType` 读取距上次键鼠活动的间隔秒数。
 - **辅助功能权限范围**：主要用于将受管 AI 窗口对齐到标签栏下方（与 Rectangle、Magnet 使用相同的系统公开 API）；另外在 Claude 位于前台时，可选在内存中检查短 UI 标签（`<= 56` 字符，跳过文本输入框）以识别 `Settings -> Usage` 页面，扫描结果绝不落盘或外传。详见 [SECURITY.md](./SECURITY.md)。

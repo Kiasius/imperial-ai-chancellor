@@ -62,6 +62,35 @@ enum BundleSecurityVerifier {
         return valid
     }
 
+    /// Verifies a vendor CLI that is installed on its own rather than inside an `.app` bundle
+    /// (for example the native Claude Code installer's `~/.local/bin/claude`). Callers must spawn the
+    /// returned symlink-resolved path, so a symlink swapped after this check is never executed.
+    static func verifiedStandaloneExecutable(_ executable: URL, expectedTeamID: String) -> URL? {
+        let resolvedExec = executable.resolvingSymlinksInPath().standardizedFileURL
+        guard FileManager.default.isExecutableFile(atPath: resolvedExec.path) else { return nil }
+
+        let key = CacheKey(
+            appPath: "",
+            execPath: resolvedExec.path,
+            teamID: expectedTeamID,
+            execMtime: modDate(of: resolvedExec)
+        )
+
+        cacheLock.lock()
+        if let cached = verifiedCache[key] {
+            cacheLock.unlock()
+            return cached ? resolvedExec : nil
+        }
+        cacheLock.unlock()
+
+        let valid = verifySignedMachO(at: resolvedExec, expectedTeamID: expectedTeamID)
+
+        cacheLock.lock()
+        verifiedCache[key] = valid
+        cacheLock.unlock()
+        return valid ? resolvedExec : nil
+    }
+
     private static func verifySignedMachO(at binaryURL: URL, expectedTeamID: String) -> Bool {
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(binaryURL as CFURL, [], &staticCode) == errSecSuccess,

@@ -67,7 +67,8 @@ When you run ChatGPT, Gemini, and Claude side by side on macOS, each app opens w
   - Each ring shows remaining percentage inside the circle with the 5-hour and weekly reset countdowns beside it (`4h34m`, `3d20h`, etc.).
   - **ChatGPT (Codex)**: Background sync via the official signed `codex` binary bundled inside `ChatGPT.app` (verified against OpenAI's Apple Developer Team ID before execution; zero model tokens).
   - **Gemini (Antigravity)**: Background sync via the official signed `agy` CLI (`--disable-slash-commands=false --print /usage --output-format json`) bundled inside `Gemini.app` (verified against Google's Apple Developer Team ID before execution; zero model tokens when handled as the built-in `/usage` slash command).
-  - **Claude and other apps**: Supports manual calibration, optional Accessibility reading of Claude's `Settings -> Usage` view, and hot-reloaded `config/usage.json` for external scripts or CLIs.
+  - **Claude**: Background sync via the official Claude Code CLI (`claude -p /usage --output-format json`), which answers `/usage` as a local command with zero model tokens. The binary is verified against Anthropic's Apple Developer Team ID before execution, runs from an empty private folder without user hooks, plugins or MCP servers, and is never saved to session history. Without the CLI, Claude's `Settings -> Usage` view can still be read via Accessibility.
+  - **Other apps**: Manual calibration (5-hour and weekly windows) and hot-reloaded `config/usage.json` for external scripts or CLIs.
 - **Context-aware `⌘1`-`⌘9` and global `⌃⌥1`-`⌃⌥9` shortcuts**: `⌘1` through `⌘9` are bound only while a managed AI app or WebView is frontmost (even if the tab bar is pinned), releasing automatically in Safari, Chrome, Finder, and editors (global `⌘1`-`⌘9` is available as an opt-in menu toggle). `⌃⌥1`-`⌃⌥9` switch tabs globally at any time, and `⌃⌥Space` toggles the tab bar on/off without auto-reappearing in the same app context.
 - **Automatic app discovery & Launch at Login**: On first launch, scans `/Applications` and `~/Applications` for installed AI apps, supporting side-by-side installs of standard ChatGPT (`com.openai.chat`) and Codex (`com.openai.codex`), Gemini / Antigravity, Claude, Perplexity, Poe, and Grok. Additional native `.app` bundles or web slots can be added via `+`. Supports native macOS Launch at Login (`SMAppService`, including System Settings approval guidance) and automatically matches English or Simplified Chinese to your system language.
 - **Small footprint**: Written in pure Swift with no third-party dependencies and no Xcode project required. Measured on Apple Silicon macOS with Liquid Glass and background CLI sync enabled at ~27 MB cold start, ~35-38 MB steady state (`0` memory leaks), and `0.0%` idle CPU (`0` idle wakeups/s).
@@ -109,13 +110,19 @@ open "build/Imperial AI Chancellor.app"
   ```bash
   "/Applications/Gemini.app/Contents/Helpers/agy" acp --login
   ```
+- **Claude (Claude Code)**: Install the native [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) CLI (found at `~/.local/bin/claude`, `/opt/homebrew/bin/claude` or `/usr/local/bin/claude`) and sign in once:
+  ```bash
+  claude auth login
+  ```
+  Limits are reported for Claude subscription accounts only.
+
   Quotas refresh quietly in the background every 3 minutes while the tab bar is visible. To sync on demand, click a quota ring to open the calibration panel, then click the Sync button.
 
 ---
 
 ## Privacy, Security & Disclaimers
 
-- **No telemetry or backend servers**: Imperial AI Chancellor has no analytics or external servers of its own. When quota sync is active, the official local vendor CLIs (`codex`, `agy`) contact their respective vendor services using your existing local sign-in.
+- **No telemetry or backend servers**: Imperial AI Chancellor has no analytics or external servers of its own. When quota sync is active, the official local vendor CLIs (`codex`, `agy`, `claude`) contact their respective vendor services using your existing local sign-in.
 - **Signature verification before CLI execution**: Before running bundled vendor CLIs, the app verifies symlink-resolved containment inside the `.app` bundle, Mach-O code signatures, and Apple Developer Team IDs (`OpenAI` / `Google`).
 - **No keylogging, cookie access, or data collection**: Never records keystrokes, clipboard contents, screenshots, or chat history, never modifies third-party `.app` bundles, and never reads third-party Keychain items or browser cookies. Idle gating uses `CGEventSource.secondsSinceLastEventType` only to check seconds elapsed since the last mouse/keyboard event.
 - **Accessibility permission scope**: Used to align and resize managed AI windows beneath the tab bar (the same macOS API used by Rectangle and Magnet) and, optionally when Claude Desktop is frontmost, to inspect short UI labels (`<= 56` chars, skipping editable text inputs) in memory only to detect Claude's `Settings -> Usage` view. See [SECURITY.md](./SECURITY.md).

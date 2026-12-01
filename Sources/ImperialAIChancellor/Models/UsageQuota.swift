@@ -103,7 +103,7 @@ struct ProviderQuota: Codable, Equatable, Sendable {
     // MARK: - Helpers
 
     private static func isLiveCLISourceName(_ name: String?) -> Bool {
-        name == CodexQuotaReader.source || name == GeminiQuotaReader.source
+        name == CodexQuotaReader.source || name == GeminiQuotaReader.source || name == ClaudeQuotaReader.source
     }
 
     private var isPrimaryLiveCLISource: Bool {
@@ -159,6 +159,25 @@ struct ProviderQuota: Codable, Equatable, Sendable {
         self.updatedAt = now
     }
 
+    /// Applies a manual weekly-window edit. The short window keeps its own source and values, and
+    /// re-entering the values already stored leaves live sync semantics untouched.
+    mutating func applyManualWeeklyEdit(_ change: ManualQuotaEdit.WeeklyChange, now: Date = Date()) {
+        switch change {
+        case let .set(percent, resetAt):
+            guard weeklyRemainingPercent != percent || weeklyResetAt != resetAt else { return }
+            weeklyRemainingPercent = percent
+            weeklyResetAt = resetAt
+            weeklySource = "manual"
+        case .clear:
+            guard weeklyRemainingPercent != nil || weeklyResetAt != nil else { return }
+            weeklyRemainingPercent = nil
+            weeklyResetAt = nil
+            weeklyLabel = nil
+            weeklySource = nil
+        }
+        updatedAt = now
+    }
+
     private static func formatClock(_ target: Date?, now: Date) -> String? {
         guard let target else { return nil }
         let cal = Calendar.current
@@ -183,6 +202,19 @@ struct ProviderQuota: Codable, Equatable, Sendable {
         } else {
             return Color(red: 0.93, green: 0.27, blue: 0.29)
         }
+    }
+}
+
+/// What the quota editor's Save button asks to store.
+struct ManualQuotaEdit: Equatable, Sendable {
+    var remainingPercent: Int
+    var resetAt: Date?
+    /// `nil` when the weekly controls were left untouched, so a live weekly source is kept as is.
+    var weekly: WeeklyChange?
+
+    enum WeeklyChange: Equatable, Sendable {
+        case set(remainingPercent: Int, resetAt: Date?)
+        case clear
     }
 }
 
